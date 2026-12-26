@@ -1,0 +1,2554 @@
+const {
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  useCallback
+} = React;
+
+/* ---------------- utils ---------------- */
+/* ============ Статический движок (localStorage) вместо Flask API ============
+   Сохраняет контракты прежнего API: api(path, opts) с теми же формами ответов,
+   ошибками .status/.data (в т.ч. 402 daily_limit). Данные: window.PHYSICS_TASKS/SECTIONS. */
+const FREE_DAILY_LIMIT_STATIC = 10;
+const LS = {
+  get(k, def) {
+    try {
+      const v = localStorage.getItem(k);
+      return v === null ? def : JSON.parse(v);
+    } catch (e) {
+      return def;
+    }
+  },
+  set(k, v) {
+    try {
+      localStorage.setItem(k, JSON.stringify(v));
+    } catch (e) {}
+  }
+};
+function ptToday() {
+  return new Date().toISOString().slice(0, 10);
+}
+function ptRand(n) {
+  let s = '';
+  const c = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  for (let i = 0; i < n; i++) s += c[Math.floor(Math.random() * c.length)];
+  return s;
+}
+function ptHash(s) {
+  /* ДЕМО-хеш только для статической версии, не для настоящих паролей */
+  s = String(s);
+  let h1 = 0xdeadbeef,
+    h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ h1 >>> 16, 2246822507) ^ Math.imul(h2 ^ h2 >>> 13, 3266489909);
+  h2 = Math.imul(h2 ^ h2 >>> 16, 2246822507) ^ Math.imul(h1 ^ h1 >>> 13, 3266489909);
+  return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+}
+function ptBaseTasks() {
+  return typeof window !== 'undefined' && window.PHYSICS_TASKS ? window.PHYSICS_TASKS : [];
+}
+function ptBaseSections() {
+  return typeof window !== 'undefined' && window.PHYSICS_SECTIONS ? window.PHYSICS_SECTIONS : [];
+}
+function ptAllTasks() {
+  const custom = LS.get('pt_custom_tasks', []);
+  const deleted = new Set(LS.get('pt_deleted_tasks', []).map(String));
+  return ptBaseTasks().concat(custom).filter(t => !deleted.has(String(t.id)));
+}
+function ptSectionsWithCounts() {
+  const tasks = ptAllTasks();
+  return ptBaseSections().map(s => {
+    const mine = tasks.filter(t => t.section_id === s.id);
+    const nums = new Set(mine.map(t => t.exam_number));
+    return {
+      ...s,
+      task_count: mine.length,
+      numbers_count: nums.size
+    };
+  });
+}
+function ptUsers() {
+  return LS.get('pt_users_db', []);
+}
+function ptSaveUsers(u) {
+  LS.set('pt_users_db', u);
+}
+function ptPublicUser(u) {
+  if (!u) return null;
+  return {
+    id: u.id,
+    name: u.name,
+    role: u.role || 'student',
+    is_premium: !!u.is_premium,
+    free_tasks_used: u.free_tasks_used || 0,
+    free_day: u.free_day || '',
+    created_at: u.created_at || ''
+  };
+}
+function ptSessions() {
+  return LS.get('pt_sessions', {});
+}
+function ptCurrentUser() {
+  const token = LS.get('pt_token', '');
+  if (!token) return null;
+  const uid = ptSessions()[token];
+  if (uid === undefined || uid === null) return null;
+  return ptUsers().find(u => u.id === uid) || null;
+}
+function ptMakeSession(userId) {
+  const token = 'tok_' + ptRand(24);
+  const all = ptSessions();
+  all[token] = userId;
+  LS.set('pt_sessions', all);
+  return token;
+}
+function ptAttemptsMap() {
+  return LS.get('pt_attempts', {});
+}
+function ptUserAttempts(name) {
+  const m = ptAttemptsMap();
+  return Array.isArray(m[name]) ? m[name] : [];
+}
+function ptUsedTodaySet(name) {
+  const today = ptToday();
+  const set = new Set();
+  ptUserAttempts(name).forEach(a => {
+    if (String(a.created_at || '').slice(0, 10) === today && a.task_id !== null && a.task_id !== undefined) set.add(a.task_id);
+  });
+  return set;
+}
+function ptFindUserByName(name) {
+  return ptUsers().find(u => u.name === name) || null;
+}
+function ptIsUnlimited(row) {
+  return !!row && (row.role === 'admin' || !!row.is_premium);
+}
+function ptLimitsInfo(name) {
+  const row = ptFindUserByName(name);
+  const used = ptUsedTodaySet(name).size;
+  const unlimited = ptIsUnlimited(row);
+  return {
+    user: name,
+    used_today: used,
+    limit: unlimited ? null : FREE_DAILY_LIMIT_STATIC,
+    remaining: unlimited ? null : Math.max(0, FREE_DAILY_LIMIT_STATIC - used),
+    is_premium: row ? !!row.is_premium : false,
+    role: row ? row.role || 'student' : 'student',
+    unlimited: unlimited,
+    day: ptToday()
+  };
+}
+function ptSyncFreeCounter(name) {
+  const row = ptFindUserByName(name);
+  if (!row) return;
+  const users = ptUsers();
+  const i = users.findIndex(u => u.name === name);
+  if (i >= 0) {
+    users[i].free_tasks_used = ptUsedTodaySet(name).size;
+    users[i].free_day = ptToday();
+    ptSaveUsers(users);
+  }
+}
+function ptResolveUserName(bodyUser) {
+  const me = ptCurrentUser();
+  if (me) return me.name;
+  const n = String(bodyUser || 'guest').trim().slice(0, 60);
+  return n || 'guest';
+}
+function ptCheckLimit(name, newIds) {
+  if (ptIsUnlimited(ptFindUserByName(name))) return true;
+  const done = ptUsedTodaySet(name);
+  const fresh = new Set((newIds || []).filter(id => id !== null && id !== undefined && !done.has(id)));
+  return done.size + fresh.size <= FREE_DAILY_LIMIT_STATIC;
+}
+function ptParseNumber(s) {
+  if (s === null || s === undefined) return null;
+  const str = String(s).trim().replace(/\u2212/g, '-').replace(/−/g, '-');
+  const m = str.match(/-?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?/);
+  if (!m) return null;
+  const v = parseFloat(m[0].replace(',', '.'));
+  return isNaN(v) ? null : v;
+}
+function ptParseIndexSet(s) {
+  if (s === null || s === undefined) return new Set();
+  const str = String(s).trim().toUpperCase();
+  const compact = str.replace(/[\s,;]+/g, '');
+  if (/^[A-E]+$/.test(compact) && compact.length > 0 && !/\d/.test(str)) {
+    const mp = {
+      A: 1,
+      B: 2,
+      C: 3,
+      D: 4,
+      E: 5
+    };
+    const out = new Set();
+    compact.split('').forEach(c => out.add(mp[c]));
+    return out;
+  }
+  const out = new Set();
+  str.split(/[,\s;]+/).forEach(p => {
+    if (!p) return;
+    if (/^\d+$/.test(p) && p.length > 1) {
+      p.split('').forEach(ch => out.add(parseInt(ch, 10)));
+    } else if (/^\d+$/.test(p)) {
+      out.add(parseInt(p, 10));
+    } else if (p.length === 1 && 'ABCDE'.indexOf(p) >= 0) {
+      out.add('ABCDE'.indexOf(p) + 1);
+    }
+  });
+  return out;
+}
+function ptCheckAnswer(task, userAnswer) {
+  const tt = taskTypeOf(task);
+  const correctRaw = String(task.correct_options !== undefined && task.correct_options !== '' ? task.correct_options : task.answer || '');
+  if (tt === 'numeric') {
+    const got = ptParseNumber(userAnswer),
+      exp = ptParseNumber(correctRaw);
+    if (got === null || exp === null) return false;
+    const tol = Number(task.tolerance || 0.02);
+    if (exp === 0) return Math.abs(got) < 1e-9;
+    return Math.abs(got - exp) <= Math.abs(exp) * tol + 1e-12;
+  }
+  if (tt === 'multi_choice') {
+    const exp = ptParseIndexSet(correctRaw),
+      got = ptParseIndexSet(userAnswer);
+    return exp.size > 0 && exp.size === got.size && [...exp].every(x => got.has(x));
+  }
+  if (tt === 'short') {
+    const norm = x => String(x).trim().toLowerCase().replace(/\s+/g, ' ').replace(/,/g, '.').replace(/^[\s.]+|[\s.]+$/g, '');
+    return norm(userAnswer) === norm(correctRaw);
+  }
+  /* single_choice */
+  const got = ptParseIndexSet(userAnswer),
+    exp = ptParseIndexSet(correctRaw);
+  if (got.size && exp.size) return got.size === exp.size && [...exp].every(x => got.has(x));
+  const u = String(userAnswer).trim().toUpperCase(),
+    e = correctRaw.trim().toUpperCase();
+  if (u.length === 1 && e.length === 1 && 'ABCDE'.indexOf(u) >= 0 && 'ABCDE'.indexOf(e) >= 0) return u === e;
+  const gn = ptParseNumber(u),
+    en = ptParseNumber(e);
+  if (gn !== null && en !== null) return Math.trunc(gn) === Math.trunc(en);
+  return u === e;
+}
+function ptRecordAttempt(name, task, userAnswer, mode, usedHint) {
+  const rec = {
+    id: Date.now() + '-' + ptRand(6),
+    user_name: name,
+    task_id: task.id,
+    section_id: task.section_id,
+    exam_number: task.exam_number,
+    topic: task.topic || '',
+    question: String(task.question || '').slice(0, 500),
+    mode: mode || 'training',
+    user_answer: String(userAnswer !== null && userAnswer !== undefined ? userAnswer : '').slice(0, 200),
+    is_correct: ptCheckAnswer(task, userAnswer) ? 1 : 0,
+    used_hint: usedHint ? 1 : 0,
+    created_at: new Date().toISOString()
+  };
+  const map = ptAttemptsMap();
+  if (!Array.isArray(map[name])) map[name] = [];
+  map[name].push(rec);
+  LS.set('pt_attempts', map);
+  ptSyncFreeCounter(name);
+  return rec;
+}
+const api = async (path, opts = {}) => {
+  const method = (opts.method || 'GET').toUpperCase();
+  let body = {};
+  if (opts.body) {
+    try {
+      body = JSON.parse(opts.body);
+    } catch (e) {
+      body = {};
+    }
+  }
+  const parts = String(path).split('?');
+  const pathname = parts[0];
+  const q = new URLSearchParams(parts[1] || '');
+  const fail = (status, data) => {
+    const err = new Error(data.message || data.error || 'HTTP ' + status);
+    err.status = status;
+    err.data = data;
+    throw err;
+  };
+  const limitBlocked = name => {
+    const info = ptLimitsInfo(name);
+    fail(402, {
+      error: 'daily_limit',
+      message: 'Бесплатный лимит исчерпан: решено ' + info.used_today + ' из ' + FREE_DAILY_LIMIT_STATIC + ' задач на сегодня. Оформите подписку, чтобы продолжить.',
+      used_today: info.used_today,
+      limit: FREE_DAILY_LIMIT_STATIC,
+      remaining: 0,
+      pricing_url: '/pricing'
+    });
+  };
+
+  /* sections */
+  if (pathname === '/api/sections' && method === 'GET') return ptSectionsWithCounts();
+  if (pathname === '/api/health' && method === 'GET') {
+    const by = {};
+    ptAllTasks().forEach(t => {
+      const k = taskTypeOf(t);
+      by[k] = (by[k] || 0) + 1;
+    });
+    return {
+      ok: true,
+      tasks: ptAllTasks().length,
+      by_type: by,
+      free_daily_limit: FREE_DAILY_LIMIT_STATIC,
+      time: new Date().toISOString(),
+      static: true
+    };
+  }
+  /* tasks list / single */
+  const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
+  if (pathname === '/api/tasks' && method === 'GET') {
+    let list = ptAllTasks().slice();
+    const sid = q.get('section_id'),
+      num = q.get('exam_number'),
+      dif = q.get('difficulty'),
+      qq = (q.get('q') || '').toLowerCase();
+    if (sid) list = list.filter(t => String(t.section_id) === String(sid));
+    if (num) list = list.filter(t => String(t.exam_number) === String(num));
+    if (dif) list = list.filter(t => String(t.difficulty) === String(dif));
+    if (qq) list = list.filter(t => String(t.question).toLowerCase().includes(qq) || String(t.topic || '').toLowerCase().includes(qq));
+    list.sort((a, b) => a.section_id - b.section_id || a.exam_number - b.exam_number || (a.id > b.id ? 1 : -1));
+    if (q.get('shuffle') === '1' || q.get('shuffle') === 'true') {
+      for (let i = list.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = list[i];
+        list[i] = list[j];
+        list[j] = tmp;
+      }
+    }
+    const lim = Math.min(parseInt(q.get('limit') || '200', 10) || 200, 500);
+    const secNames = {};
+    ptBaseSections().forEach(s => secNames[s.id] = s.name);
+    return list.slice(0, lim).map(t => {
+      const d = {
+        ...t
+      };
+      d.section_name = d.section_name || secNames[t.section_id] || '';
+      d.task_type = taskTypeOf(t);
+      d.type = d.task_type;
+      delete d.answer;
+      delete d.correct_options;
+      delete d.solution;
+      return d;
+    });
+  }
+  if (taskMatch && method === 'GET') {
+    const t = ptAllTasks().find(x => String(x.id) === String(taskMatch[1]));
+    if (!t) fail(404, {
+      error: 'task not found'
+    });
+    const d = {
+      ...t
+    };
+    d.task_type = taskTypeOf(t);
+    d.type = d.task_type;
+    delete d.answer;
+    delete d.correct_options;
+    delete d.solution;
+    return d;
+  }
+  if (pathname === '/api/tasks' && method === 'POST') {
+    const canon = taskTypeOf({
+      task_type: body.task_type || body.type
+    });
+    let correct = body.correct_options;
+    if (correct === undefined || correct === null || correct === '') correct = body.answer;
+    if (!body.section_id || !body.exam_number || !body.question || correct === undefined || correct === null || correct === '') fail(400, {
+      error: 'missing required field: section_id / exam_number / question / correct_options (answer)'
+    });
+    if ((canon === 'single_choice' || canon === 'multi_choice') && (!Array.isArray(body.options) || body.options.length < 2)) fail(400, {
+      error: 'Для тестовых типов нужны options — список из минимум 2 вариантов'
+    });
+    const corrStr = Array.isArray(correct) ? correct.join(',') : String(correct);
+    const task = {
+      id: 'custom-' + Date.now(),
+      section_id: +body.section_id,
+      exam_number: +body.exam_number,
+      topic: body.topic || 'Добавлено вручную',
+      task_type: canon,
+      type: canon,
+      question: body.question,
+      options: body.options || null,
+      correct_options: corrStr,
+      answer: corrStr,
+      unit: body.unit || '',
+      tolerance: parseFloat(String(body.tolerance || 0.02).replace(',', '.')) || 0.02,
+      solution: body.solution || '',
+      hint: body.hint || '',
+      difficulty: +body.difficulty || 1,
+      source: 'admin'
+    };
+    const custom = LS.get('pt_custom_tasks', []);
+    custom.push(task);
+    LS.set('pt_custom_tasks', custom);
+    return {
+      ok: true,
+      id: task.id,
+      task_type: canon,
+      correct_options: corrStr
+    };
+  }
+  if (taskMatch && method === 'DELETE') {
+    const id = taskMatch[1];
+    const custom = LS.get('pt_custom_tasks', []);
+    const kept = custom.filter(t => String(t.id) !== String(id));
+    if (kept.length !== custom.length) {
+      LS.set('pt_custom_tasks', kept);
+      return {
+        ok: true
+      };
+    }
+    const deleted = LS.get('pt_deleted_tasks', []);
+    if (!deleted.map(String).includes(String(id))) {
+      deleted.push(isNaN(+id) ? id : +id);
+      LS.set('pt_deleted_tasks', deleted);
+    }
+    return {
+      ok: true
+    };
+  }
+  /* check / bulk-check */
+  if (pathname === '/api/check' && method === 'POST') {
+    const name = ptResolveUserName(body.user);
+    const task = ptAllTasks().find(t => String(t.id) === String(body.task_id));
+    if (!task) fail(404, {
+      error: 'task not found'
+    });
+    if (!ptCheckLimit(name, [task.id])) limitBlocked(name);
+    const rec = ptRecordAttempt(name, task, body.answer, body.mode || 'training', body.used_hint);
+    const corr = String(task.correct_options !== undefined && task.correct_options !== '' ? task.correct_options : task.answer || '');
+    const resp = {
+      correct: !!rec.is_correct,
+      task_id: task.id,
+      correct_answer: corr,
+      correct_options: corr,
+      task_type: taskTypeOf(task),
+      unit: task.unit || ''
+    };
+    if ((body.mode || 'training') === 'training') {
+      resp.solution = task.solution || '';
+      resp.hint = task.hint || '';
+    }
+    return resp;
+  }
+  if (pathname === '/api/bulk-check' && method === 'POST') {
+    const name = ptResolveUserName(body.user);
+    const items = Array.isArray(body.items) ? body.items : [];
+    if (!ptCheckLimit(name, items.map(i => i.task_id))) limitBlocked(name);
+    const results = [];
+    items.forEach(it => {
+      const task = ptAllTasks().find(t => String(t.id) === String(it.task_id));
+      if (!task) return;
+      const rec = ptRecordAttempt(name, task, it.answer, 'exam', false);
+      const corr = String(task.correct_options !== undefined && task.correct_options !== '' ? task.correct_options : task.answer || '');
+      results.push({
+        task_id: task.id,
+        correct: !!rec.is_correct,
+        correct_answer: corr,
+        correct_options: corr,
+        task_type: taskTypeOf(task),
+        solution: task.solution || '',
+        hint: task.hint || '',
+        unit: task.unit || ''
+      });
+    });
+    return {
+      results: results
+    };
+  }
+  /* stats / limits / reset */
+  if (pathname === '/api/stats' && method === 'GET') {
+    const name = ptResolveUserName(q.get('user'));
+    const attempts = ptUserAttempts(name);
+    const total = attempts.length;
+    const corrN = attempts.filter(a => a.is_correct).length;
+    const uniq = new Set(attempts.filter(a => a.is_correct).map(a => a.task_id)).size;
+    const byTask = {};
+    attempts.forEach(a => {
+      byTask[a.task_id] = Math.max(byTask[a.task_id] || 0, a.is_correct ? 1 : 0);
+    });
+    const mastered = Object.values(byTask).filter(v => v === 1).length;
+    const per = ptBaseSections().map(s => {
+      const mine = attempts.filter(a => a.section_id === s.id);
+      const c = mine.filter(a => a.is_correct).length;
+      return {
+        section_id: s.id,
+        name: s.name,
+        icon: s.icon,
+        attempts: mine.length,
+        correct: c,
+        percent: mine.length ? Math.round(1000 * c / mine.length) / 10 : 0
+      };
+    });
+    const hist = attempts.slice().reverse().slice(0, 50).map(a => ({
+      ...a
+    }));
+    const row = ptFindUserByName(name);
+    return {
+      user: name,
+      total_attempts: total,
+      correct_attempts: corrN,
+      percent: total ? Math.round(1000 * corrN / total) / 10 : 0,
+      unique_solved: uniq,
+      mastered: mastered,
+      per_section: per,
+      history: hist,
+      limits: ptLimitsInfo(name),
+      account: ptPublicUser(row)
+    };
+  }
+  if (pathname === '/api/reset-stats' && method === 'POST') {
+    const name = ptResolveUserName(body.user);
+    const map = ptAttemptsMap();
+    map[name] = [];
+    LS.set('pt_attempts', map);
+    ptSyncFreeCounter(name);
+    return {
+      ok: true
+    };
+  }
+  if (pathname === '/api/limits' && method === 'GET') {
+    const name = ptResolveUserName(q.get('user'));
+    return {
+      user: name,
+      limits: ptLimitsInfo(name),
+      account: ptPublicUser(ptFindUserByName(name))
+    };
+  }
+  /* auth */
+  if (pathname === '/api/auth/register' && method === 'POST') {
+    const name = String(body.name || body.username || '').trim().slice(0, 60);
+    const password = String(body.password || '');
+    if (name.length < 2) fail(400, {
+      error: 'Имя пользователя должно быть не короче 2 символов'
+    });
+    if (password.length < 4) fail(400, {
+      error: 'Пароль должен быть не короче 4 символов'
+    });
+    const users = ptUsers();
+    const existing = users.find(u => u.name === name);
+    if (existing && existing.password_hash) fail(409, {
+      error: 'Пользователь с таким именем уже существует — войдите через «Вход»'
+    });
+    const hasAdmin = users.some(u => u.role === 'admin');
+    const role = hasAdmin ? 'student' : 'admin';
+    let user;
+    if (existing) {
+      existing.password_hash = ptHash(password);
+      existing.role = role;
+      user = existing;
+    } else {
+      user = {
+        id: Date.now(),
+        name: name,
+        password_hash: ptHash(password),
+        role: role,
+        is_premium: false,
+        free_tasks_used: 0,
+        free_day: '',
+        created_at: new Date().toISOString()
+      };
+      users.push(user);
+    }
+    ptSaveUsers(users);
+    return {
+      token: ptMakeSession(user.id),
+      user: ptPublicUser(user)
+    };
+  }
+  if (pathname === '/api/auth/login' && method === 'POST') {
+    const name = String(body.name || body.username || '').trim().slice(0, 60);
+    const user = ptFindUserByName(name);
+    if (!user || !user.password_hash) fail(401, {
+      error: 'Пользователь не найден или у аккаунта нет пароля. Зарегистрируйтесь.'
+    });
+    if (ptHash(String(body.password || '')) !== user.password_hash) fail(401, {
+      error: 'Неверный пароль'
+    });
+    return {
+      token: ptMakeSession(user.id),
+      user: ptPublicUser(user)
+    };
+  }
+  if (pathname === '/api/auth/me' && method === 'GET') {
+    const me = ptCurrentUser();
+    if (!me) fail(401, {
+      error: 'not authenticated'
+    });
+    return {
+      user: ptPublicUser(me),
+      limits: ptLimitsInfo(me.name)
+    };
+  }
+  if (pathname === '/api/premium/demo-activate' && method === 'POST') {
+    const me = ptCurrentUser();
+    if (!me) fail(401, {
+      error: 'Войдите в аккаунт, чтобы оформить подписку'
+    });
+    const users = ptUsers();
+    const i = users.findIndex(u => u.id === me.id);
+    if (i >= 0) users[i].is_premium = true;
+    ptSaveUsers(users);
+    const fresh = users[i] || me;
+    return {
+      ok: true,
+      demo: true,
+      user: ptPublicUser(fresh),
+      limits: ptLimitsInfo(fresh.name)
+    };
+  }
+  /* admin users */
+  if (pathname === '/api/admin/users' && method === 'GET') {
+    const me = ptCurrentUser();
+    if (!me || me.role !== 'admin') fail(403, {
+      error: 'Требуются права администратора (войдите аккаунтом с ролью admin)'
+    });
+    return ptUsers().map(u => {
+      const p = ptPublicUser(u);
+      p.limits = ptLimitsInfo(u.name);
+      p.has_password = !!u.password_hash;
+      return p;
+    });
+  }
+  const adminUserMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)$/);
+  if (adminUserMatch && method === 'POST') {
+    const me = ptCurrentUser();
+    if (!me || me.role !== 'admin') fail(403, {
+      error: 'Требуются права администратора'
+    });
+    const users = ptUsers();
+    const i = users.findIndex(u => String(u.id) === String(adminUserMatch[1]));
+    if (i < 0) fail(404, {
+      error: 'user not found'
+    });
+    if ('is_premium' in body) users[i].is_premium = !!body.is_premium;
+    if (body.role === 'student' || body.role === 'admin') users[i].role = body.role;
+    ptSaveUsers(users);
+    return {
+      ok: true,
+      user: ptPublicUser(users[i])
+    };
+  }
+  fail(404, {
+    error: 'not found: ' + method + ' ' + pathname
+  });
+};
+const authHeaders = token => token ? {
+  Authorization: `Bearer ${token}`
+} : {};
+const fmtTime = s => {
+  s = Math.max(0, Math.floor(s));
+  const m = Math.floor(s / 60),
+    ss = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+};
+const DIFF_LABEL = {
+  1: 'Базовый',
+  2: 'Повышенный',
+  3: 'Высокий'
+};
+const TYPE_LABEL = {
+  single: 'Выбор ответа',
+  single_choice: 'Выбор одного ответа',
+  multiple: 'Несколько ответов',
+  multi_choice: 'Несколько ответов',
+  numeric: 'Числовой ответ',
+  short: 'Краткий ответ'
+};
+/* канонический тип задачи (task_type в приоритете; легаси single/multiple тоже понимаем) */
+const taskTypeOf = t => {
+  const v = String(t && (t.task_type || t.type) || 'numeric');
+  return v === 'single' ? 'single_choice' : v === 'multiple' ? 'multi_choice' : v;
+};
+function useLocal(key, init) {
+  const [v, setV] = useState(() => {
+    try {
+      const x = localStorage.getItem(key);
+      return x !== null ? JSON.parse(x) : init;
+    } catch (e) {
+      return init;
+    }
+  });
+  const set = useCallback(nv => {
+    setV(prev => {
+      const val = typeof nv === 'function' ? nv(prev) : nv;
+      try {
+        localStorage.setItem(key, JSON.stringify(val));
+      } catch (e) {}
+      return val;
+    });
+  }, [key]);
+  return [v, set];
+}
+
+/* ---------------- small components ---------------- */
+function Stars({
+  n
+}) {
+  return /*#__PURE__*/React.createElement("span", {
+    title: DIFF_LABEL[n] || '',
+    className: "tracking-wide"
+  }, [1, 2, 3].map(i => /*#__PURE__*/React.createElement("span", {
+    key: i,
+    className: i <= n ? 'text-amber-500' : 'text-slate-300 dark:text-slate-600'
+  }, "\u2605")));
+}
+function SectionBadge({
+  task,
+  sections
+}) {
+  const sec = (sections || []).find(s => s.id === task.section_id);
+  return /*#__PURE__*/React.createElement("span", {
+    className: "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-xs font-bold"
+  }, sec ? `${sec.icon} ${sec.name}` : '');
+}
+
+/* ---------------- App ---------------- */
+function App() {
+  const [dark, setDark] = useLocal('pt_theme', false);
+  const [user, setUser] = useLocal('pt_user', 'guest');
+  const [token, setToken] = useLocal('pt_token', '');
+  const [me, setMe] = useState(null);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [view, setView] = useState(() => typeof location !== 'undefined' && location.pathname.includes('/pricing') ? 'pricing' : 'home');
+  const [sections, setSections] = useState([]);
+  const [stats, setStats] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [toast, setToast] = useState('');
+  const [runnerCfg, setRunnerCfg] = useState(null);
+  const [runnerNonce, setRunnerNonce] = useState(0);
+  const [anonId] = useState(() => {
+    try {
+      let a = localStorage.getItem('pt_anon');
+      if (!a) {
+        a = 'anon-' + Math.random().toString(36).slice(2, 12);
+        localStorage.setItem('pt_anon', a);
+      }
+      return a;
+    } catch (e) {
+      return 'guest';
+    }
+  });
+  /* ключ статистики/лимитов: аккаунт > заданное имя > анонимный id этого браузера */
+  const effKey = me?.name || (user && user !== 'guest' ? user : anonId);
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', !!dark);
+  }, [dark]);
+  useEffect(() => {
+    loadAll();
+  }, []);
+  useEffect(() => {
+    refreshMe();
+  }, [token]);
+  useEffect(() => {
+    if (effKey) loadStats();
+  }, [effKey, view]);
+  useEffect(() => {
+    const onPop = () => setView(location.pathname.includes('/pricing') ? 'pricing' : 'home');
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+  const showToast = m => {
+    setToast(m);
+    setTimeout(() => setToast(''), 3200);
+  };
+  const go = v => {
+    setView(v);
+    try {
+      const base = location.pathname.indexOf('/physics-trainer/') >= 0 ? '/physics-trainer' : '';
+      history.pushState({}, '', v === 'pricing' ? base + '/pricing' : base + '/');
+    } catch (e) {}
+    window.scrollTo({
+      top: 0,
+      behavior: 'smooth'
+    });
+  };
+  async function loadAll() {
+    setLoading(true);
+    try {
+      const secs = await api('/api/sections');
+      setSections(secs);
+      await loadStats();
+    } catch (e) {
+      showToast('Сервер недоступен: ' + e.message);
+    }
+    setLoading(false);
+  }
+  async function loadStats() {
+    try {
+      const s = await api(`/api/stats?user=${encodeURIComponent(effKey || 'guest')}`, {
+        headers: authHeaders(token)
+      });
+      setStats(s);
+    } catch (e) {}
+  }
+  async function refreshMe() {
+    if (!token) {
+      setMe(null);
+      return null;
+    }
+    try {
+      const d = await api('/api/auth/me', {
+        headers: authHeaders(token)
+      });
+      setMe(d.user);
+      return d.user;
+    } catch (e) {
+      setMe(null);
+      setToken('');
+      return null;
+    }
+  }
+  const onAuthSuccess = (tok, usr) => {
+    setToken(tok);
+    setMe(usr);
+    setUser(usr.name);
+    setAuthOpen(false);
+    showToast(`С возвращением, ${usr.name}!${usr.role === 'admin' ? ' (вы администратор)' : ''}`);
+  };
+  const logout = () => {
+    setToken('');
+    setMe(null);
+    showToast('Вы вышли из аккаунта');
+  };
+  const totalTasks = sections.reduce((a, s) => a + (s.task_count || 0), 0);
+  return /*#__PURE__*/React.createElement("div", {
+    className: "min-h-screen flex flex-col"
+  }, /*#__PURE__*/React.createElement("header", {
+    className: "sticky top-0 z-40 backdrop-blur bg-white/80 dark:bg-slate-950/80 border-b border-slate-200 dark:border-slate-800"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center gap-3"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => setView('home'),
+    className: "flex items-center gap-2.5 font-display font-bold text-[15px] sm:text-base"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white grid place-items-center text-lg shadow-soft"
+  }, "\u269B"), /*#__PURE__*/React.createElement("span", {
+    className: "leading-tight text-left"
+  }, "\u0422\u0440\u0435\u043D\u0430\u0436\u0451\u0440", /*#__PURE__*/React.createElement("br", {
+    className: "sm:hidden"
+  }), " ", /*#__PURE__*/React.createElement("span", {
+    className: "text-indigo-600 dark:text-indigo-400"
+  }, "\u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D"))), /*#__PURE__*/React.createElement("nav", {
+    className: "ml-auto flex items-center gap-1 sm:gap-2 text-xs sm:text-sm font-bold"
+  }, [['home', 'Задания'], ['stats', 'Статистика'], ['pricing', '👑 Тарифы'], ['admin', 'Админка']].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
+    key: v,
+    onClick: () => go(v),
+    className: `px-2.5 sm:px-3 py-2 rounded-xl transition ${view === v || v === 'home' && view === 'runner' ? 'bg-indigo-600 text-white shadow-soft' : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'}`
+  }, l)), me ? /*#__PURE__*/React.createElement("span", {
+    className: "flex items-center gap-1.5"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: `hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-extrabold ${me.is_premium ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300' : 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300'}`,
+    title: me.role === 'admin' ? 'Администратор' : me.is_premium ? 'Premium подписка' : 'Бесплатный аккаунт'
+  }, me.is_premium ? '👑 ' : '', me.name, me.role === 'admin' ? ' · admin' : ''), /*#__PURE__*/React.createElement("button", {
+    onClick: logout,
+    title: "\u0412\u044B\u0439\u0442\u0438",
+    className: "px-2.5 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+  }, "\u0412\u044B\u0439\u0442\u0438")) : /*#__PURE__*/React.createElement("button", {
+    onClick: () => setAuthOpen(true),
+    className: "px-3 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900 font-extrabold transition active:scale-95"
+  }, "\u0412\u0445\u043E\u0434"), /*#__PURE__*/React.createElement("button", {
+    onClick: () => setDark(!dark),
+    title: "\u0422\u0451\u043C\u043D\u0430\u044F / \u0441\u0432\u0435\u0442\u043B\u0430\u044F \u0442\u0435\u043C\u0430",
+    className: "w-10 h-10 rounded-xl grid place-items-center hover:bg-slate-100 dark:hover:bg-slate-800 text-lg"
+  }, dark ? '☀️' : '🌙')))), /*#__PURE__*/React.createElement("main", {
+    className: "flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8"
+  }, view === 'home' && /*#__PURE__*/React.createElement(Home, {
+    sections: sections,
+    stats: stats,
+    loading: loading,
+    user: effKey,
+    displayName: me ? me.name : user && user !== 'guest' ? user : 'Гость',
+    me: me,
+    setUser: u => {
+      setUser(u);
+    },
+    onOpenAuth: () => setAuthOpen(true),
+    onPricing: () => go('pricing'),
+    startRunner: cfg => {
+      setRunnerCfg(cfg);
+      setRunnerNonce(Date.now());
+      setView('runner');
+    }
+  }), view === 'runner' && /*#__PURE__*/React.createElement(Runner, {
+    key: runnerNonce,
+    cfg: runnerCfg || {},
+    user: effKey,
+    token: token,
+    me: me,
+    sections: sections,
+    showToast: showToast,
+    onExit: () => go('home'),
+    onRestart: () => setRunnerNonce(Date.now()),
+    onStats: () => {
+      loadStats();
+      setView('stats');
+    },
+    onPremium: () => go('pricing')
+  }), view === 'stats' && /*#__PURE__*/React.createElement(StatsView, {
+    stats: stats,
+    user: effKey,
+    setUser: setUser,
+    token: token,
+    reload: loadStats,
+    showToast: showToast,
+    goHome: () => go('home'),
+    onPricing: () => go('pricing')
+  }), view === 'pricing' && /*#__PURE__*/React.createElement(PricingView, {
+    me: me,
+    token: token,
+    showToast: showToast,
+    onOpenAuth: () => setAuthOpen(true),
+    onActivated: () => {
+      refreshMe();
+      loadStats();
+    },
+    goHome: () => go('home')
+  }), view === 'admin' && /*#__PURE__*/React.createElement(AdminView, {
+    sections: sections,
+    showToast: showToast,
+    me: me,
+    authToken: token,
+    onOpenAuth: () => setAuthOpen(true)
+  })), /*#__PURE__*/React.createElement("footer", {
+    className: "border-t border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-500 dark:text-slate-400 px-4"
+  }, "\u0422\u0440\u0435\u043D\u0430\u0436\u0451\u0440 \u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D \xB7 ", totalTasks || '180+', " \u0437\u0430\u0434\u0430\u0447 \u0441 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \xB7 \u043D\u043E\u043C\u0435\u0440\u0430 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 1\u201330 \xB7 \u0440\u0435\u0436\u0438\u043C\u044B \xAB\u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430\xBB \u0438 \xAB\u042D\u043A\u0437\u0430\u043C\u0435\u043D\xBB", me?.is_premium ? ' · у вас Premium 👑' : ' · бесплатно 10 задач в день', " \xB7 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438"), authOpen && /*#__PURE__*/React.createElement(AuthModal, {
+    onClose: () => setAuthOpen(false),
+    onSuccess: onAuthSuccess,
+    showToast: showToast
+  }), toast && /*#__PURE__*/React.createElement("div", {
+    className: "fixed bottom-5 left-1/2 -translate-x-1/2 z-50 bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-5 py-3 rounded-2xl shadow-2xl text-sm font-bold pop-in max-w-[92vw] text-center"
+  }, toast));
+}
+
+/* ---------------- лимит / paywall ---------------- */
+function DailyLimitBar({
+  limits,
+  onPricing
+}) {
+  if (!limits) return null;
+  if (limits.unlimited) return /*#__PURE__*/React.createElement("p", {
+    className: "text-sm font-extrabold text-amber-600 dark:text-amber-400 mt-3"
+  }, limits.role === 'admin' ? '∞ Без ограничений (администратор)' : '👑 Premium: без дневного лимита');
+  const pct = Math.min(100, Math.round(100 * (limits.used_today || 0) / (limits.limit || 10)));
+  return /*#__PURE__*/React.createElement("div", {
+    className: "mt-3.5"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex justify-between text-xs font-extrabold"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-slate-500 dark:text-slate-400"
+  }, "\u0421\u0435\u0433\u043E\u0434\u043D\u044F \u0431\u0435\u0441\u043F\u043B\u0430\u0442\u043D\u043E"), /*#__PURE__*/React.createElement("span", null, limits.used_today, " \u0438\u0437 ", limits.limit, " \u0437\u0430\u0434\u0430\u0447")), /*#__PURE__*/React.createElement("div", {
+    className: "h-2.5 bg-slate-100 dark:bg-slate-800 rounded-full mt-1.5 overflow-hidden"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: `h-full rounded-full transition-all duration-500 ${pct >= 100 ? 'bg-rose-500' : pct >= 70 ? 'bg-amber-500' : 'bg-gradient-to-r from-indigo-500 to-violet-500'}`,
+    style: {
+      width: pct + '%'
+    }
+  })), (limits.remaining ?? 10) <= 0 ? /*#__PURE__*/React.createElement("button", {
+    onClick: onPricing,
+    className: "mt-2.5 text-xs font-extrabold text-rose-600 dark:text-rose-400 hover:underline"
+  }, "\u041B\u0438\u043C\u0438\u0442 \u0438\u0441\u0447\u0435\u0440\u043F\u0430\u043D \u2014 \u043E\u0444\u043E\u0440\u043C\u0438\u0442\u044C \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0443 \uD83D\uDC51") : /*#__PURE__*/React.createElement("button", {
+    onClick: onPricing,
+    className: "mt-2.5 text-xs font-extrabold text-indigo-600 dark:text-indigo-400 hover:underline"
+  }, "\u0411\u0435\u0437 \u043B\u0438\u043C\u0438\u0442\u0430 \u0441 Premium \uD83D\uDC51"));
+}
+function Paywall({
+  used,
+  limit,
+  onPricing,
+  onExit
+}) {
+  return /*#__PURE__*/React.createElement("div", {
+    className: "max-w-lg mx-auto bg-white dark:bg-slate-900 border-2 border-amber-300 dark:border-amber-800 rounded-[28px] p-8 text-center mt-8 fade-up shadow-soft"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-6xl"
+  }, "\uD83D\uDC51"), /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-black text-2xl mt-3"
+  }, "\u041E\u0444\u043E\u0440\u043C\u0438\u0442\u0435 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0443"), /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-500 dark:text-slate-400 font-semibold mt-2"
+  }, "\u0411\u0435\u0441\u043F\u043B\u0430\u0442\u043D\u044B\u0439 \u043B\u0438\u043C\u0438\u0442 \u0438\u0441\u0447\u0435\u0440\u043F\u0430\u043D: \u0441\u0435\u0433\u043E\u0434\u043D\u044F \u0440\u0435\u0448\u0435\u043D\u043E ", used ?? limit, " \u0438\u0437 ", limit || 10, " \u0437\u0430\u0434\u0430\u0447. \u0421 Premium \u043B\u0438\u043C\u0438\u0442\u0430 \u043D\u0435\u0442 \u2014 \u0440\u0435\u0448\u0430\u0439\u0442\u0435 \u0441\u043A\u043E\u043B\u044C\u043A\u043E \u0443\u0433\u043E\u0434\u043D\u043E, \u0432 \u043E\u0431\u043E\u0438\u0445 \u0440\u0435\u0436\u0438\u043C\u0430\u0445."), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-col sm:flex-row justify-center gap-3 mt-6"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: onPricing,
+    className: "bg-gradient-to-r from-amber-500 to-orange-500 text-white font-display font-bold px-6 py-3.5 rounded-2xl shadow-lg hover:scale-[1.03] active:scale-95 transition"
+  }, "\uD83D\uDC51 \u0422\u0430\u0440\u0438\u0444\u044B \u0438 \u043E\u043F\u043B\u0430\u0442\u0430"), /*#__PURE__*/React.createElement("button", {
+    onClick: onExit,
+    className: "bg-slate-100 dark:bg-slate-800 font-extrabold px-6 py-3.5 rounded-2xl active:scale-95 transition"
+  }, "\u2190 \u041D\u0430 \u0433\u043B\u0430\u0432\u043D\u0443\u044E")), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-slate-400 font-semibold mt-4"
+  }, "\u041B\u0438\u043C\u0438\u0442 \u043E\u0431\u043D\u043E\u0432\u043B\u044F\u0435\u0442\u0441\u044F \u043A\u0430\u0436\u0434\u044B\u0439 \u0434\u0435\u043D\u044C \u0432 \u043F\u043E\u043B\u043D\u043E\u0447\u044C (UTC)."));
+}
+
+/* ---------------- Home ---------------- */
+function Home({
+  sections,
+  stats,
+  loading,
+  user,
+  displayName,
+  me,
+  setUser,
+  onOpenAuth,
+  onPricing,
+  startRunner
+}) {
+  const [sectionId, setSectionId] = useState(null);
+  const [examNumber, setExamNumber] = useState(null);
+  const [difficulty, setDifficulty] = useState(0);
+  const [mode, setMode] = useState('training');
+  const [count, setCount] = useState(10);
+  const [shuffle, setShuffle] = useState(true);
+  const [avail, setAvail] = useState(0);
+  const [profileDraft, setProfileDraft] = useState(displayName && displayName !== 'Гость' ? displayName : '');
+  const query = useMemo(() => {
+    const p = new URLSearchParams();
+    if (sectionId) p.set('section_id', sectionId);
+    if (examNumber) p.set('exam_number', examNumber);
+    if (difficulty) p.set('difficulty', difficulty);
+    p.set('shuffle', shuffle ? '1' : '0');
+    p.set('limit', 500);
+    return p.toString();
+  }, [sectionId, examNumber, difficulty, shuffle]);
+  useEffect(() => {
+    let alive = true;
+    api(`/api/tasks?${query}`).then(d => {
+      if (alive) setAvail(d.length);
+    }).catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [query]);
+  const start = () => {
+    startRunner({
+      sectionId,
+      examNumber,
+      difficulty,
+      mode,
+      count,
+      shuffle,
+      nonce: Date.now()
+    });
+  };
+  const quickStart = m => startRunner({
+    sectionId,
+    examNumber,
+    difficulty,
+    mode: m,
+    count: m === 'exam' ? 10 : count,
+    shuffle: true,
+    nonce: Date.now()
+  });
+  const perSectionStat = id => (stats?.per_section || []).find(x => x.section_id === id);
+  return /*#__PURE__*/React.createElement("div", {
+    className: "space-y-8"
+  }, /*#__PURE__*/React.createElement("section", {
+    className: "relative overflow-hidden rounded-[28px] bg-gradient-to-br from-indigo-700 via-violet-700 to-fuchsia-700 text-white px-6 py-10 sm:px-10 sm:py-12 grid-bg fade-up"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "absolute -right-10 -top-16 text-[220px] opacity-15 select-none pointer-events-none leading-none"
+  }, "\u269B"), /*#__PURE__*/React.createElement("div", {
+    className: "relative max-w-2xl"
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "font-display text-[11px] sm:text-xs tracking-[0.25em] uppercase opacity-80"
+  }, "\u0415\u0413\u042D \xB7 \u0424\u0438\u0437\u0438\u043A\u0430 \xB7 1\u201330 \u0437\u0430\u0434\u0430\u043D\u0438\u044F"), /*#__PURE__*/React.createElement("h1", {
+    className: "font-display font-black text-3xl sm:text-5xl leading-tight mt-3"
+  }, "\u0420\u0435\u0448\u0430\u0439. \u041F\u0440\u043E\u0432\u0435\u0440\u044F\u0439.", /*#__PURE__*/React.createElement("br", null), "\u0421\u0434\u0430\u0432\u0430\u0439 \u043D\u0430 \u043C\u0430\u043A\u0441\u0438\u043C\u0443\u043C."), /*#__PURE__*/React.createElement("p", {
+    className: "mt-4 text-white/85 font-medium sm:text-lg"
+  }, "190+ \u0437\u0430\u0434\u0430\u0447 \u0441 \u043F\u043E\u0448\u0430\u0433\u043E\u0432\u044B\u043C\u0438 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \u0438 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430\u043C\u0438: \u043E\u0442 \u043A\u0438\u043D\u0435\u043C\u0430\u0442\u0438\u043A\u0438 \u0434\u043E \u0430\u0441\u0442\u0440\u043E\u0444\u0438\u0437\u0438\u043A\u0438. \u041C\u0433\u043D\u043E\u0432\u0435\u043D\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u0432 \u0442\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0435 \u2014 \u0447\u0435\u0441\u0442\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C \u044D\u043A\u0437\u0430\u043C\u0435\u043D\u0430 \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C."), /*#__PURE__*/React.createElement("div", {
+    className: "mt-6 flex flex-wrap gap-3"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => quickStart('training'),
+    className: "bg-white text-indigo-700 font-extrabold px-6 py-3.5 rounded-2xl shadow-xl hover:scale-[1.03] active:scale-95 transition"
+  }, "\u25B6 \u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430 \u0441\u0435\u0439\u0447\u0430\u0441"), /*#__PURE__*/React.createElement("button", {
+    onClick: () => quickStart('exam'),
+    className: "bg-white/15 border border-white/40 backdrop-blur font-extrabold px-6 py-3.5 rounded-2xl hover:bg-white/25 active:scale-95 transition"
+  }, "\u23F1 \u042D\u043A\u0437\u0430\u043C\u0435\u043D \xB7 10 \u0437\u0430\u0434\u0430\u0447")), /*#__PURE__*/React.createElement("div", {
+    className: "mt-7 flex flex-wrap gap-2 text-xs font-bold"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "bg-white/15 rounded-full px-3 py-1.5"
+  }, "\uD83D\uDCDA ", sections.reduce((a, s) => a + (s.task_count || 0), 0) || 180, " \u0437\u0430\u0434\u0430\u0447"), /*#__PURE__*/React.createElement("span", {
+    className: "bg-white/15 rounded-full px-3 py-1.5"
+  }, "\uD83E\uDDE9 6 \u0440\u0430\u0437\u0434\u0435\u043B\u043E\u0432 \xD7 30 \u043D\u043E\u043C\u0435\u0440\u043E\u0432"), /*#__PURE__*/React.createElement("span", {
+    className: "bg-white/15 rounded-full px-3 py-1.5"
+  }, "\u2705 \u0420\u0435\u0448\u0435\u043D\u043E \u0432\u0435\u0440\u043D\u043E: ", stats?.mastered || 0), /*#__PURE__*/React.createElement("span", {
+    className: "bg-white/15 rounded-full px-3 py-1.5"
+  }, "\uD83C\uDFAF \u0422\u043E\u0447\u043D\u043E\u0441\u0442\u044C: ", stats?.percent || 0, "%")))), /*#__PURE__*/React.createElement("section", {
+    className: "grid md:grid-cols-5 gap-4 fade-up",
+    style: {
+      animationDelay: '.05s'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "md:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 shadow-sm"
+  }, me ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("label", {
+    className: "text-xs font-extrabold uppercase tracking-wider text-slate-400"
+  }, "\u0412\u0430\u0448 \u0430\u043A\u043A\u0430\u0443\u043D\u0442"), /*#__PURE__*/React.createElement("div", {
+    className: "font-display font-bold text-lg mt-2"
+  }, me.is_premium ? '👑 ' : '', me.name, " ", /*#__PURE__*/React.createElement("span", {
+    className: "text-xs font-sans font-extrabold bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 px-2 py-1 rounded-full align-middle"
+  }, me.role === 'admin' ? 'администратор' : me.is_premium ? 'Premium' : 'student')), /*#__PURE__*/React.createElement(DailyLimitBar, {
+    limits: stats?.limits,
+    onPricing: onPricing
+  })) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("label", {
+    className: "text-xs font-extrabold uppercase tracking-wider text-slate-400"
+  }, "\u041F\u0440\u043E\u0444\u0438\u043B\u044C \u0438 \u0434\u043D\u0435\u0432\u043D\u043E\u0439 \u043B\u0438\u043C\u0438\u0442"), /*#__PURE__*/React.createElement("div", {
+    className: "flex gap-2 mt-2.5"
+  }, /*#__PURE__*/React.createElement("input", {
+    value: profileDraft,
+    onChange: e => setProfileDraft(e.target.value),
+    onKeyDown: e => {
+      if (e.key === 'Enter') setUser(profileDraft.trim() || 'guest');
+    },
+    placeholder: "\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: anna",
+    className: "flex-1 min-w-0 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 font-bold outline-none focus:ring-2 ring-indigo-500"
+  }), /*#__PURE__*/React.createElement("button", {
+    onClick: () => setUser(profileDraft.trim() || 'guest'),
+    className: "bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold px-4 rounded-xl active:scale-95 transition"
+  }, "OK")), /*#__PURE__*/React.createElement(DailyLimitBar, {
+    limits: stats?.limits,
+    onPricing: onPricing
+  }), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-slate-500 dark:text-slate-400 mt-3 font-medium"
+  }, "\u0421\u0435\u0439\u0447\u0430\u0441 \u0432\u044B \u0433\u043E\u0441\u0442\u044C \xAB", displayName, "\xBB. ", /*#__PURE__*/React.createElement("button", {
+    onClick: onOpenAuth,
+    className: "text-indigo-600 dark:text-indigo-400 font-extrabold hover:underline"
+  }, "\u0417\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u0443\u0439\u0442\u0435\u0441\u044C"), " \u2014 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0438 Premium \u043F\u0440\u0438\u0432\u044F\u0436\u0443\u0442\u0441\u044F \u043A \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0443."))), /*#__PURE__*/React.createElement("div", {
+    className: "md:col-span-3 grid sm:grid-cols-2 gap-4"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => setMode('training'),
+    className: `text-left rounded-3xl p-5 border-2 transition active:scale-[.98] ${mode === 'training' ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/60 shadow-soft' : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-indigo-300'}`
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-2xl"
+  }, "\uD83C\uDF93"), /*#__PURE__*/React.createElement("div", {
+    className: "font-display font-bold mt-1.5"
+  }, "\u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430"), /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-slate-500 dark:text-slate-400 font-medium mt-1"
+  }, "\u041F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u0441\u0440\u0430\u0437\u0443 \u043F\u043E\u0441\u043B\u0435 \u043E\u0442\u0432\u0435\u0442\u0430, \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430 \u043F\u043E \u043A\u043D\u043E\u043F\u043A\u0435, \u0440\u0435\u0448\u0435\u043D\u0438\u0435 \u2014 \u043F\u043E\u0441\u043B\u0435 \u043F\u043E\u043F\u044B\u0442\u043A\u0438. \u0418\u0434\u0435\u0430\u043B\u044C\u043D\u043E \u0434\u043B\u044F \u0440\u0430\u0437\u0431\u043E\u0440\u0430 \u0442\u0435\u043C."), mode === 'training' && /*#__PURE__*/React.createElement("span", {
+    className: "inline-block mt-3 text-xs font-extrabold bg-indigo-600 text-white px-2.5 py-1 rounded-full"
+  }, "\u0412\u042B\u0411\u0420\u0410\u041D")), /*#__PURE__*/React.createElement("button", {
+    onClick: () => setMode('exam'),
+    className: `text-left rounded-3xl p-5 border-2 transition active:scale-[.98] ${mode === 'exam' ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/60 shadow-soft' : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-indigo-300'}`
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-2xl"
+  }, "\uD83D\uDCDD"), /*#__PURE__*/React.createElement("div", {
+    className: "font-display font-bold mt-1.5"
+  }, "\u042D\u043A\u0437\u0430\u043C\u0435\u043D"), /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-slate-500 dark:text-slate-400 font-medium mt-1"
+  }, "\u0411\u0435\u0437 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043E\u043A \u0438 \u043C\u0433\u043D\u043E\u0432\u0435\u043D\u043D\u043E\u0439 \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438, \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C. \u0420\u0430\u0437\u0431\u043E\u0440 \u0432\u0441\u0435\u0445 \u0437\u0430\u0434\u0430\u0447 \u2014 \u0432 \u043A\u043E\u043D\u0446\u0435. \u041A\u0430\u043A \u043D\u0430 \u043D\u0430\u0441\u0442\u043E\u044F\u0449\u0435\u043C \u0415\u0413\u042D."), mode === 'exam' && /*#__PURE__*/React.createElement("span", {
+    className: "inline-block mt-3 text-xs font-extrabold bg-indigo-600 text-white px-2.5 py-1 rounded-full"
+  }, "\u0412\u042B\u0411\u0420\u0410\u041D")))), /*#__PURE__*/React.createElement("section", null, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-end justify-between flex-wrap gap-3"
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-bold text-xl sm:text-2xl"
+  }, "\u0420\u0430\u0437\u0434\u0435\u043B\u044B \u0444\u0438\u0437\u0438\u043A\u0438"), /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-slate-500 dark:text-slate-400 font-medium mt-1"
+  }, "\u041D\u0430\u0436\u043C\u0438\u0442\u0435 \u043D\u0430 \u0440\u0430\u0437\u0434\u0435\u043B, \u0447\u0442\u043E\u0431\u044B \u0444\u0438\u043B\u044C\u0442\u0440\u043E\u0432\u0430\u0442\u044C \u0437\u0430\u0434\u0430\u043D\u0438\u044F. \u041F\u043E\u0432\u0442\u043E\u0440\u043D\u043E\u0435 \u043D\u0430\u0436\u0430\u0442\u0438\u0435 \u2014 \u0441\u0431\u0440\u043E\u0441.")), sectionId && /*#__PURE__*/React.createElement("button", {
+    onClick: () => setSectionId(null),
+    className: "text-sm font-extrabold text-indigo-600 dark:text-indigo-400 hover:underline"
+  }, "\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C \u0444\u0438\u043B\u044C\u0442\u0440 \u2715")), loading ? /*#__PURE__*/React.createElement("div", {
+    className: "mt-5 text-slate-400 font-bold"
+  }, "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0440\u0430\u0437\u0434\u0435\u043B\u043E\u0432\u2026") : /*#__PURE__*/React.createElement("div", {
+    className: "grid sm:grid-cols-2 lg:grid-cols-3 gap-4 mt-5"
+  }, sections.map((s, i) => {
+    const st = perSectionStat(s.id);
+    const active = sectionId === s.id;
+    return /*#__PURE__*/React.createElement("button", {
+      key: s.id,
+      onClick: () => setSectionId(active ? null : s.id),
+      className: `fade-up text-left bg-white dark:bg-slate-900 border-2 rounded-3xl p-5 transition hover:-translate-y-0.5 hover:shadow-soft ${active ? 'border-indigo-500 shadow-soft' : 'border-slate-200 dark:border-slate-800'}`,
+      style: {
+        animationDelay: `${i * 0.05}s`
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "flex items-start justify-between gap-3"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-100 to-violet-100 dark:from-indigo-950 dark:to-violet-950 grid place-items-center text-2xl"
+    }, s.icon || '📘'), active && /*#__PURE__*/React.createElement("span", {
+      className: "text-[11px] font-extrabold bg-indigo-600 text-white px-2 py-1 rounded-full"
+    }, "\u0412\u042B\u0411\u0420\u0410\u041D")), /*#__PURE__*/React.createElement("div", {
+      className: "font-display font-bold mt-3 leading-snug"
+    }, s.name), /*#__PURE__*/React.createElement("p", {
+      className: "text-sm text-slate-500 dark:text-slate-400 font-medium mt-1 min-h-[40px]"
+    }, s.description), /*#__PURE__*/React.createElement("div", {
+      className: "flex gap-2 mt-3 text-xs font-extrabold text-slate-500 dark:text-slate-400"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "bg-slate-100 dark:bg-slate-800 rounded-full px-2.5 py-1"
+    }, s.task_count, " \u0437\u0430\u0434\u0430\u0447"), /*#__PURE__*/React.createElement("span", {
+      className: "bg-slate-100 dark:bg-slate-800 rounded-full px-2.5 py-1"
+    }, "\u043D\u043E\u043C\u0435\u0440\u0430 1\u201330"), st && st.attempts > 0 && /*#__PURE__*/React.createElement("span", {
+      className: "bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 rounded-full px-2.5 py-1"
+    }, st.percent, "% \u0432\u0435\u0440\u043D\u043E")), st && st.attempts > 0 && /*#__PURE__*/React.createElement("div", {
+      className: "h-2 bg-slate-100 dark:bg-slate-800 rounded-full mt-3 overflow-hidden"
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "h-full bg-gradient-to-r from-indigo-500 to-violet-500 rounded-full transition-all",
+      style: {
+        width: Math.min(100, st.percent) + '%'
+      }
+    })));
+  }))), /*#__PURE__*/React.createElement("section", {
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7 shadow-sm"
+  }, /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-bold text-xl sm:text-2xl"
+  }, "\u041D\u043E\u043C\u0435\u0440 \u0437\u0430\u0434\u0430\u043D\u0438\u044F \u0415\u0413\u042D"), /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-slate-500 dark:text-slate-400 font-medium mt-1"
+  }, "\u041A\u043E\u043D\u043A\u0440\u0435\u0442\u043D\u044B\u0439 \u043D\u043E\u043C\u0435\u0440 \u0438\u043B\u0438 \u0432\u0435\u0441\u044C \u0440\u0430\u0437\u0434\u0435\u043B \u043F\u043E\u0434\u0440\u044F\u0434. \u041A\u0430\u0436\u0434\u044B\u0439 \u043D\u043E\u043C\u0435\u0440 \u043F\u0440\u0435\u0434\u0441\u0442\u0430\u0432\u043B\u0435\u043D \u0437\u0430\u0434\u0430\u0447\u0430\u043C\u0438 \u0438\u0437 \u0432\u0441\u0435\u0445 \u0440\u0430\u0437\u0434\u0435\u043B\u043E\u0432."), /*#__PURE__*/React.createElement("div", {
+    className: "grid grid-cols-6 sm:grid-cols-10 lg:grid-cols-15 gap-2 mt-5",
+    style: {
+      gridTemplateColumns: 'repeat(auto-fill,minmax(52px,1fr))'
+    }
+  }, Array.from({
+    length: 30
+  }, (_, i) => i + 1).map(n => /*#__PURE__*/React.createElement("button", {
+    key: n,
+    onClick: () => setExamNumber(examNumber === n ? null : n),
+    className: `py-3 rounded-2xl font-display font-bold text-sm transition active:scale-90 ${examNumber === n ? 'bg-indigo-600 text-white shadow-soft' : 'bg-slate-100 dark:bg-slate-800 hover:bg-indigo-100 dark:hover:bg-indigo-950 hover:text-indigo-700 dark:hover:text-indigo-300'}`
+  }, n))), /*#__PURE__*/React.createElement("div", {
+    className: "grid sm:grid-cols-4 gap-3 mt-6"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
+  }, "\u0421\u043B\u043E\u0436\u043D\u043E\u0441\u0442\u044C"), /*#__PURE__*/React.createElement("select", {
+    value: difficulty,
+    onChange: e => setDifficulty(+e.target.value),
+    className: "mt-1.5 w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-3 font-bold outline-none focus:ring-2 ring-indigo-500"
+  }, /*#__PURE__*/React.createElement("option", {
+    value: 0
+  }, "\u041B\u044E\u0431\u0430\u044F"), /*#__PURE__*/React.createElement("option", {
+    value: 1
+  }, "\u2605 \u0411\u0430\u0437\u043E\u0432\u044B\u0439"), /*#__PURE__*/React.createElement("option", {
+    value: 2
+  }, "\u2605\u2605 \u041F\u043E\u0432\u044B\u0448\u0435\u043D\u043D\u044B\u0439"), /*#__PURE__*/React.createElement("option", {
+    value: 3
+  }, "\u2605\u2605\u2605 \u0412\u044B\u0441\u043E\u043A\u0438\u0439"))), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
+  }, "\u041A\u043E\u043B\u0438\u0447\u0435\u0441\u0442\u0432\u043E \u0437\u0430\u0434\u0430\u0447"), /*#__PURE__*/React.createElement("select", {
+    value: count,
+    onChange: e => setCount(+e.target.value),
+    className: "mt-1.5 w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-3 font-bold outline-none focus:ring-2 ring-indigo-500"
+  }, [5, 10, 15, 20, 30].map(n => /*#__PURE__*/React.createElement("option", {
+    key: n,
+    value: n
+  }, n, " \u0437\u0430\u0434\u0430\u0447")))), /*#__PURE__*/React.createElement("label", {
+    className: "flex items-center gap-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3 cursor-pointer select-none mt-0 sm:mt-6"
+  }, /*#__PURE__*/React.createElement("input", {
+    type: "checkbox",
+    checked: shuffle,
+    onChange: e => setShuffle(e.target.checked),
+    className: "w-5 h-5 accent-indigo-600"
+  }), /*#__PURE__*/React.createElement("span", {
+    className: "font-bold text-sm"
+  }, "\u0421\u043B\u0443\u0447\u0430\u0439\u043D\u044B\u0439 \u043F\u043E\u0440\u044F\u0434\u043E\u043A")), /*#__PURE__*/React.createElement("div", {
+    className: "flex items-end"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: start,
+    disabled: !avail,
+    className: "w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft hover:scale-[1.02] active:scale-95 transition disabled:opacity-40 disabled:scale-100"
+  }, "\u041D\u0430\u0447\u0430\u0442\u044C \xB7 ", mode === 'training' ? 'тренировка' : 'экзамен', /*#__PURE__*/React.createElement("span", {
+    className: "block text-[11px] font-sans font-bold opacity-80 mt-0.5"
+  }, "\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u0437\u0430\u0434\u0430\u0447: ", avail)))), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-slate-400 font-semibold mt-4"
+  }, "\uD83D\uDCA1 \u0415\u0434\u0438\u043D\u0438\u0446\u044B \u0438\u0437\u043C\u0435\u0440\u0435\u043D\u0438\u044F \u0443\u0447\u0438\u0442\u044B\u0432\u0430\u044E\u0442\u0441\u044F: \u0434\u043B\u044F \u0447\u0438\u0441\u043B\u043E\u0432\u044B\u0445 \u043E\u0442\u0432\u0435\u0442\u043E\u0432 \u0434\u043E\u043F\u0443\u0441\u0442\u0438\u043C\u0430 \u043F\u043E\u0433\u0440\u0435\u0448\u043D\u043E\u0441\u0442\u044C (\u043E\u0431\u044B\u0447\u043D\u043E 2%, \u0434\u043B\u044F \u03C0-\u0437\u0430\u0434\u0430\u0447 \u2014 5%). \u0412\u0432\u043E\u0434\u0438\u0442\u0435 \u0447\u0438\u0441\u043B\u043E \u0441 \u0435\u0434\u0438\u043D\u0438\u0446\u0435\u0439 \u0438\u043B\u0438 \u0431\u0435\u0437 \u2014 \u0440\u0430\u0437\u0431\u0435\u0440\u0451\u0442\u0441\u044F \u043F\u0430\u0440\u0441\u0435\u0440.")));
+}
+
+/* ---------------- Runner ---------------- */
+function Runner({
+  cfg,
+  user,
+  token,
+  me,
+  sections,
+  showToast,
+  onExit,
+  onStats,
+  onRestart,
+  onPremium
+}) {
+  const [queue, setQueue] = useState(null);
+  const [idx, setIdx] = useState(0);
+  const [answers, setAnswers] = useState({}); // taskId -> answer string/value
+  const [checked, setChecked] = useState({}); // training: taskId -> {correct, correct_answer, solution}
+  const [hintUsed, setHintUsed] = useState({});
+  const [showHint, setShowHint] = useState({});
+  const [examResults, setExamResults] = useState(null);
+  const [timeLeft, setTimeLeft] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [loadErr, setLoadErr] = useState('');
+  const [paywall, setPaywall] = useState(null); // {used, limit} когда бесплатный лимит исчерпан
+
+  const isExam = cfg.mode === 'exam';
+  const task = queue ? queue[idx] : null;
+  useEffect(() => {
+    loadQueue();
+  }, []);
+  useEffect(() => {
+    if (!isExam || examResults || !queue) return;
+    setTimeLeft(queue.length * 180);
+    const t = setInterval(() => {
+      setTimeLeft(s => {
+        if (s <= 1) {
+          clearInterval(t);
+          finishExam(true);
+          return 0;
+        }
+        return s - 1;
+      });
+    }, 1000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line
+  }, [queue]);
+  async function loadQueue() {
+    try {
+      // дневной лимит: сначала узнаём остаток бесплатных задач
+      let remaining = null;
+      try {
+        const lim = await api(`/api/limits?user=${encodeURIComponent(user || 'guest')}`, {
+          headers: authHeaders(token)
+        });
+        const L = lim.limits || {};
+        if (!L.unlimited) {
+          remaining = L.remaining !== null && L.remaining !== undefined ? L.remaining : Math.max(0, (L.limit || 10) - (L.used_today || 0));
+          if (remaining <= 0) {
+            setPaywall({
+              used: L.used_today || 0,
+              limit: L.limit || 10
+            });
+            setQueue([]);
+            return;
+          }
+        }
+      } catch (e) {/* лимиты недоступны — не блокируем, сервер всё равно проверит */}
+      const p = new URLSearchParams();
+      if (cfg.sectionId) p.set('section_id', cfg.sectionId);
+      if (cfg.examNumber) p.set('exam_number', cfg.examNumber);
+      if (cfg.difficulty) p.set('difficulty', cfg.difficulty);
+      p.set('shuffle', cfg.shuffle === false ? '0' : '1');
+      p.set('limit', 500);
+      const all = await api(`/api/tasks?${p.toString()}`);
+      if (!all.length) {
+        setLoadErr('По выбранным фильтрам задачи не найдены. Смягчите фильтры на главной.');
+        setQueue([]);
+        return;
+      }
+      let n = cfg.count ? Math.min(cfg.count, all.length) : all.length;
+      if (remaining !== null && n > remaining) {
+        n = remaining;
+        showToast(`Бесплатный лимит: сегодня доступно ещё ${remaining} задач`);
+      }
+      setQueue(all.slice(0, n));
+    } catch (e) {
+      setLoadErr('Не удалось загрузить задачи: ' + e.message);
+      setQueue([]);
+    }
+  }
+  const getAnswer = t => {
+    const a = answers[t.id];
+    const tt = taskTypeOf(t);
+    if (tt === 'single_choice') return a !== undefined ? String(a) : '';
+    if (tt === 'multi_choice') return Array.isArray(a) ? a.slice().sort((x, y) => x - y).join(',') : '';
+    return a !== undefined ? String(a) : '';
+  };
+  async function checkTraining() {
+    if (!task) return;
+    const ans = getAnswer(task);
+    if (!ans) {
+      showToast('Введите ответ, прежде чем проверять');
+      return;
+    }
+    setBusy(true);
+    try {
+      const r = await api('/api/check', {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify({
+          task_id: task.id,
+          answer: ans,
+          user: user || 'guest',
+          mode: 'training',
+          used_hint: !!hintUsed[task.id]
+        })
+      });
+      setChecked(prev => ({
+        ...prev,
+        [task.id]: r
+      }));
+    } catch (e) {
+      if (e.status === 402) {
+        setPaywall({
+          used: e.data && e.data.used_today || 10,
+          limit: e.data && e.data.limit || 10
+        });
+      } else showToast(e.message);
+    }
+    setBusy(false);
+  }
+  async function finishExam(auto = false) {
+    if (!queue || examResults) return;
+    if (!auto && !window.confirm('Завершить экзамен и проверить все ответы?')) return;
+    setBusy(true);
+    try {
+      const items = queue.map(t => ({
+        task_id: t.id,
+        answer: getAnswer(t)
+      }));
+      const r = await api('/api/bulk-check', {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify({
+          user: user || 'guest',
+          items
+        })
+      });
+      setExamResults(r.results);
+      showToast(auto ? 'Время вышло — экзамен завершён автоматически' : 'Экзамен завершён!');
+    } catch (e) {
+      if (e.status === 402) {
+        setPaywall({
+          used: e.data && e.data.used_today || 10,
+          limit: e.data && e.data.limit || 10
+        });
+      } else showToast(e.message);
+    }
+    setBusy(false);
+  }
+  if (queue === null) return /*#__PURE__*/React.createElement("div", {
+    className: "py-24 text-center font-display font-bold text-slate-400"
+  }, "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043C \u0437\u0430\u0434\u0430\u0447\u0438\u2026 \u269B");
+  if (paywall) return /*#__PURE__*/React.createElement(Paywall, {
+    used: paywall.used,
+    limit: paywall.limit,
+    onPricing: onPremium,
+    onExit: onExit
+  });
+  if (loadErr || !queue.length) return /*#__PURE__*/React.createElement("div", {
+    className: "max-w-lg mx-auto text-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 mt-10"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-5xl"
+  }, "\uD83E\uDDEA"), /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-bold text-xl mt-3"
+  }, "\u041D\u0435\u0442 \u0437\u0430\u0434\u0430\u0447"), /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-500 font-medium mt-2"
+  }, loadErr), /*#__PURE__*/React.createElement("button", {
+    onClick: onExit,
+    className: "mt-5 bg-indigo-600 text-white font-extrabold px-6 py-3 rounded-2xl"
+  }, "\u2190 \u041D\u0430 \u0433\u043B\u0430\u0432\u043D\u0443\u044E"));
+
+  /* --- exam results screen --- */
+  if (isExam && examResults) {
+    const correctCount = examResults.filter(r => r.correct).length;
+    const pct = Math.round(100 * correctCount / queue.length);
+    const mark = pct >= 80 ? '5' : pct >= 60 ? '4' : pct >= 40 ? '3' : '2';
+    return /*#__PURE__*/React.createElement("div", {
+      className: "max-w-3xl mx-auto space-y-5 fade-up"
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "bg-gradient-to-br from-indigo-700 to-violet-700 text-white rounded-[28px] p-8 text-center grid-bg"
+    }, /*#__PURE__*/React.createElement("p", {
+      className: "text-xs font-display tracking-[0.25em] uppercase opacity-80"
+    }, "\u0420\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442\u044B \u044D\u043A\u0437\u0430\u043C\u0435\u043D\u0430"), /*#__PURE__*/React.createElement("div", {
+      className: "font-display font-black text-6xl mt-3"
+    }, correctCount, /*#__PURE__*/React.createElement("span", {
+      className: "text-2xl opacity-70"
+    }, "/", queue.length)), /*#__PURE__*/React.createElement("p", {
+      className: "font-bold mt-2 text-white/85"
+    }, pct, "% \u0432\u0435\u0440\u043D\u044B\u0445 \u043E\u0442\u0432\u0435\u0442\u043E\u0432 \xB7 \u043F\u0440\u0435\u0434\u0432\u0430\u0440\u0438\u0442\u0435\u043B\u044C\u043D\u0430\u044F \u043E\u0442\u043C\u0435\u0442\u043A\u0430: ", /*#__PURE__*/React.createElement("b", {
+      className: "text-2xl"
+    }, mark)), /*#__PURE__*/React.createElement("div", {
+      className: "flex justify-center gap-3 mt-6 flex-wrap"
+    }, /*#__PURE__*/React.createElement("button", {
+      onClick: () => onRestart && onRestart(),
+      className: "bg-white text-indigo-700 font-extrabold px-5 py-3 rounded-2xl active:scale-95 transition"
+    }, "\u21BB \u0415\u0449\u0451 \u0440\u0430\u0437"), /*#__PURE__*/React.createElement("button", {
+      onClick: onStats,
+      className: "bg-white/15 border border-white/40 font-extrabold px-5 py-3 rounded-2xl active:scale-95 transition"
+    }, "\uD83D\uDCCA \u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430"), /*#__PURE__*/React.createElement("button", {
+      onClick: onExit,
+      className: "bg-white/15 border border-white/40 font-extrabold px-5 py-3 rounded-2xl active:scale-95 transition"
+    }, "\uD83C\uDFE0 \u0413\u043B\u0430\u0432\u043D\u0430\u044F"))), queue.map((t, i) => {
+      const res = examResults.find(r => r.task_id === t.id);
+      return /*#__PURE__*/React.createElement("article", {
+        key: t.id,
+        className: `bg-white dark:bg-slate-900 border-2 rounded-3xl p-5 sm:p-6 ${res?.correct ? 'border-emerald-300 dark:border-emerald-900' : 'border-rose-300 dark:border-rose-900'}`
+      }, /*#__PURE__*/React.createElement("div", {
+        className: "flex flex-wrap items-center gap-2 text-xs font-extrabold"
+      }, /*#__PURE__*/React.createElement("span", {
+        className: res?.correct ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 rounded-full' : 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 px-2.5 py-1 rounded-full'
+      }, res?.correct ? '✓ Верно' : '✗ Неверно'), /*#__PURE__*/React.createElement(SectionBadge, {
+        task: t,
+        sections: sections
+      }), /*#__PURE__*/React.createElement("span", {
+        className: "text-slate-400"
+      }, "\u0417\u0430\u0434\u0430\u043D\u0438\u0435 \u2116", t.exam_number, " \xB7 ", t.topic)), /*#__PURE__*/React.createElement("p", {
+        className: "font-bold mt-3 whitespace-pre-line"
+      }, t.question), /*#__PURE__*/React.createElement("p", {
+        className: "text-sm font-semibold mt-3 text-slate-600 dark:text-slate-300"
+      }, "\u0412\u0430\u0448 \u043E\u0442\u0432\u0435\u0442: ", /*#__PURE__*/React.createElement("b", null, String(getAnswer(t) || '—')), " \xB7 \u041F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u044B\u0439: ", /*#__PURE__*/React.createElement("b", {
+        className: "text-indigo-600 dark:text-indigo-400"
+      }, displayCorrect(t, res))), res?.solution && /*#__PURE__*/React.createElement("div", {
+        className: "mt-3 bg-slate-50 dark:bg-slate-800/70 rounded-2xl p-4 text-sm whitespace-pre-line font-medium text-slate-700 dark:text-slate-200"
+      }, /*#__PURE__*/React.createElement("b", {
+        className: "text-indigo-600 dark:text-indigo-400"
+      }, "\u0420\u0435\u0448\u0435\u043D\u0438\u0435:"), '\n', res.solution));
+    }));
+  }
+  const result = task ? checked[task.id] : null;
+  const answeredCount = queue.filter(t => getAnswer(t)).length;
+  return /*#__PURE__*/React.createElement("div", {
+    className: "max-w-3xl mx-auto fade-up"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap items-center gap-2 sm:gap-3 mb-4"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: onExit,
+    className: "font-extrabold text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 rounded-2xl hover:border-indigo-400 active:scale-95 transition"
+  }, "\u2190 \u0417\u0430\u0434\u0430\u043D\u0438\u044F"), /*#__PURE__*/React.createElement("span", {
+    className: `text-xs font-extrabold px-3 py-2 rounded-full ${isExam ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300' : 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'}`
+  }, isExam ? '📝 ЭКЗАМЕН' : '🎓 ТРЕНИРОВКА'), /*#__PURE__*/React.createElement("span", {
+    className: "text-sm font-extrabold text-slate-500 dark:text-slate-400"
+  }, "\u0417\u0430\u0434\u0430\u0447\u0430 ", idx + 1, " \u0438\u0437 ", queue.length), isExam && timeLeft !== null && /*#__PURE__*/React.createElement("span", {
+    className: `ml-auto font-display font-bold px-3 py-2 rounded-2xl ${timeLeft < 60 ? 'bg-rose-600 text-white animate-pulse' : 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'}`
+  }, "\u23F1 ", fmtTime(timeLeft)), !isExam && /*#__PURE__*/React.createElement("span", {
+    className: "ml-auto text-sm font-extrabold text-slate-500 dark:text-slate-400"
+  }, "\u0420\u0435\u0448\u0435\u043D\u043E \u0441 \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u043E\u0439: ", Object.keys(checked).length)), /*#__PURE__*/React.createElement("div", {
+    className: "h-2.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden mb-5"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "h-full bg-gradient-to-r from-indigo-500 via-violet-500 to-fuchsia-500 transition-all duration-500",
+    style: {
+      width: (idx + 1) / queue.length * 100 + '%'
+    }
+  })), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap gap-1.5 mb-5"
+  }, queue.map((t, i) => {
+    const done = isExam ? !!getAnswer(t) : !!checked[t.id];
+    const ok = !isExam && checked[t.id]?.correct;
+    const bad = !isExam && checked[t.id] && !checked[t.id].correct;
+    return /*#__PURE__*/React.createElement("button", {
+      key: t.id,
+      onClick: () => setIdx(i),
+      title: `Задача ${i + 1}${done ? ' · отвечено' : ''}`,
+      className: `w-8 h-8 rounded-lg text-xs font-extrabold transition active:scale-90 ${i === idx ? 'ring-2 ring-indigo-500 ring-offset-2 dark:ring-offset-slate-950' : ''} ${ok ? 'bg-emerald-500 text-white' : bad ? 'bg-rose-500 text-white' : done ? 'bg-indigo-500 text-white' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-500'}`
+    }, i + 1);
+  })), /*#__PURE__*/React.createElement("article", {
+    key: task.id,
+    className: "pop-in bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[28px] p-5 sm:p-8 shadow-sm"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap items-center gap-2 text-xs font-bold"
+  }, /*#__PURE__*/React.createElement(SectionBadge, {
+    task: task,
+    sections: sections
+  }), /*#__PURE__*/React.createElement("span", {
+    className: "bg-slate-100 dark:bg-slate-800 px-2.5 py-1 rounded-full font-extrabold"
+  }, "\u0415\u0413\u042D \u2116", task.exam_number), /*#__PURE__*/React.createElement("span", {
+    className: "text-slate-500 dark:text-slate-400 font-semibold"
+  }, task.topic), /*#__PURE__*/React.createElement("span", {
+    className: "ml-auto flex items-center gap-2"
+  }, /*#__PURE__*/React.createElement(Stars, {
+    n: task.difficulty
+  }), /*#__PURE__*/React.createElement("span", {
+    className: "text-slate-400"
+  }, DIFF_LABEL[task.difficulty]))), /*#__PURE__*/React.createElement("p", {
+    className: "text-[17px] sm:text-lg font-bold leading-relaxed mt-4 whitespace-pre-line"
+  }, task.question), /*#__PURE__*/React.createElement("div", {
+    className: "mt-6"
+  }, taskTypeOf(task) === 'single_choice' && task.options && /*#__PURE__*/React.createElement("div", {
+    className: "space-y-2.5"
+  }, task.options.map((opt, i) => {
+    const val = String(i + 1);
+    const sel = String(answers[task.id]) === val;
+    return /*#__PURE__*/React.createElement("label", {
+      key: i,
+      className: "opt-radio block cursor-pointer"
+    }, /*#__PURE__*/React.createElement("input", {
+      type: "radio",
+      name: `q-${task.id}`,
+      className: "sr-only",
+      checked: sel,
+      onChange: () => setAnswers(p => ({
+        ...p,
+        [task.id]: val
+      })),
+      disabled: !!result
+    }), /*#__PURE__*/React.createElement("span", {
+      className: `flex items-start gap-3 border-2 rounded-2xl px-4 py-3.5 font-semibold transition ${sel ? '' : 'border-slate-200 dark:border-slate-700 hover:border-indigo-300 bg-white dark:bg-slate-900'}`
+    }, /*#__PURE__*/React.createElement("span", {
+      className: "shrink-0 w-7 h-7 rounded-full bg-indigo-600 text-white grid place-items-center text-xs font-display font-bold"
+    }, i + 1), /*#__PURE__*/React.createElement("span", {
+      className: "pt-0.5 whitespace-pre-line"
+    }, opt)));
+  })), taskTypeOf(task) === 'multi_choice' && task.options && /*#__PURE__*/React.createElement("div", {
+    className: "space-y-2.5"
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-xs font-extrabold uppercase tracking-wide text-indigo-600 dark:text-indigo-400"
+  }, "\u0412\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u0432\u0441\u0435 \u0432\u0435\u0440\u043D\u044B\u0435 \u0432\u0430\u0440\u0438\u0430\u043D\u0442\u044B"), task.options.map((opt, i) => {
+    const val = i + 1;
+    const arr = Array.isArray(answers[task.id]) ? answers[task.id] : [];
+    const sel = arr.includes(val);
+    return /*#__PURE__*/React.createElement("label", {
+      key: i,
+      className: "opt-check block cursor-pointer"
+    }, /*#__PURE__*/React.createElement("input", {
+      type: "checkbox",
+      className: "sr-only",
+      checked: sel,
+      disabled: !!result,
+      onChange: e => {
+        setAnswers(p => {
+          const cur = Array.isArray(p[task.id]) ? p[task.id] : [];
+          return {
+            ...p,
+            [task.id]: e.target.checked ? [...cur, val] : cur.filter(x => x !== val)
+          };
+        });
+      }
+    }), /*#__PURE__*/React.createElement("span", {
+      className: `flex items-start gap-3 border-2 rounded-2xl px-4 py-3.5 font-semibold transition ${sel ? '' : 'border-slate-200 dark:border-slate-700 hover:border-indigo-300 bg-white dark:bg-slate-900'}`
+    }, /*#__PURE__*/React.createElement("span", {
+      className: `shrink-0 w-7 h-7 rounded-lg grid place-items-center text-xs font-display font-bold ${sel ? 'bg-indigo-600 text-white' : 'bg-slate-200 dark:bg-slate-700'}`
+    }, sel ? '✓' : i + 1), /*#__PURE__*/React.createElement("span", {
+      className: "pt-0.5 whitespace-pre-line"
+    }, opt)));
+  })), (taskTypeOf(task) === 'numeric' || taskTypeOf(task) === 'short') && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("label", {
+    className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
+  }, taskTypeOf(task) === 'numeric' ? 'Ваш числовой ответ' : 'Краткий ответ'), /*#__PURE__*/React.createElement("div", {
+    className: "flex gap-2 mt-2"
+  }, /*#__PURE__*/React.createElement("input", {
+    value: answers[task.id] || '',
+    disabled: !!result,
+    onChange: e => setAnswers(p => ({
+      ...p,
+      [task.id]: e.target.value
+    })),
+    onKeyDown: e => {
+      if (e.key === 'Enter' && !isExam) checkTraining();
+    },
+    placeholder: taskTypeOf(task) === 'numeric' ? 'Например: 12 или 2,5' : 'Введите ответ',
+    inputMode: taskTypeOf(task) === 'numeric' ? 'decimal' : 'text',
+    autoFocus: true,
+    className: "flex-1 min-w-0 text-lg font-extrabold bg-slate-50 dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3.5 outline-none focus:border-indigo-500 focus:ring-4 ring-indigo-100 dark:ring-indigo-950 disabled:opacity-60"
+  }), task.unit && /*#__PURE__*/React.createElement("span", {
+    className: "self-center font-extrabold text-slate-400 bg-slate-100 dark:bg-slate-800 px-3 py-2.5 rounded-xl text-sm"
+  }, task.unit)), taskTypeOf(task) === 'numeric' && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-slate-400 font-semibold mt-2"
+  }, "\u041C\u043E\u0436\u043D\u043E \u043F\u0438\u0441\u0430\u0442\u044C \xAB5 \u043C/\u0441\xBB, \xAB2,5\xBB \u0438\u043B\u0438 \xAB2.5\xBB \u2014 \u0435\u0434\u0438\u043D\u0438\u0446\u044B \u0438 \u0437\u0430\u043F\u044F\u0442\u0430\u044F \u0443\u0447\u0438\u0442\u044B\u0432\u0430\u044E\u0442\u0441\u044F, \u043F\u043E\u0433\u0440\u0435\u0448\u043D\u043E\u0441\u0442\u044C \u0434\u043E ", (task.tolerance * 100).toFixed(0), "%."))), !isExam && task.hint && /*#__PURE__*/React.createElement("div", {
+    className: "mt-5"
+  }, !showHint[task.id] ? /*#__PURE__*/React.createElement("button", {
+    onClick: () => {
+      setShowHint(p => ({
+        ...p,
+        [task.id]: true
+      }));
+      setHintUsed(p => ({
+        ...p,
+        [task.id]: true
+      }));
+    },
+    className: "text-sm font-extrabold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 px-4 py-2.5 rounded-2xl hover:bg-amber-100 active:scale-95 transition"
+  }, "\uD83D\uDCA1 \u041F\u043E\u043A\u0430\u0437\u0430\u0442\u044C \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0443") : /*#__PURE__*/React.createElement("div", {
+    className: "bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-2xl p-4 text-sm font-semibold whitespace-pre-line fade-up"
+  }, "\uD83D\uDCA1 ", /*#__PURE__*/React.createElement("b", null, "\u041F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430:"), " ", task.hint)), result && /*#__PURE__*/React.createElement("div", {
+    className: `mt-5 rounded-3xl p-5 border-2 pop-in ${result.correct ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800' : 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800'}`
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "font-display font-bold text-lg"
+  }, result.correct ? '🎉 Верно!' : '❌ Неверно'), /*#__PURE__*/React.createElement("p", {
+    className: "font-semibold mt-1 text-sm sm:text-base"
+  }, "\u041F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u044B\u0439 \u043E\u0442\u0432\u0435\u0442: ", /*#__PURE__*/React.createElement("b", {
+    className: "text-indigo-700 dark:text-indigo-300"
+  }, displayCorrect(task, result)), !result.correct && taskTypeOf(task) === 'numeric' && task.unit ? ` (${task.unit})` : ''), result.solution && /*#__PURE__*/React.createElement("div", {
+    className: "mt-3 bg-white/70 dark:bg-slate-900/70 rounded-2xl p-4 text-sm sm:text-[15px] font-medium whitespace-pre-line leading-relaxed"
+  }, /*#__PURE__*/React.createElement("b", {
+    className: "text-indigo-600 dark:text-indigo-400"
+  }, "\u0420\u0435\u0448\u0435\u043D\u0438\u0435:"), '\n', result.solution))), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap gap-3 mt-5"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => setIdx(Math.max(0, idx - 1)),
+    disabled: idx === 0,
+    className: "px-5 py-3.5 rounded-2xl font-extrabold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 disabled:opacity-40 active:scale-95 transition"
+  }, "\u2190 \u041D\u0430\u0437\u0430\u0434"), !isExam && !result && /*#__PURE__*/React.createElement("button", {
+    onClick: checkTraining,
+    disabled: busy,
+    className: "flex-1 min-w-[170px] bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft hover:scale-[1.02] active:scale-95 transition disabled:opacity-50"
+  }, busy ? 'Проверяем…' : 'Проверить ответ'), !isExam && result && (idx < queue.length - 1 ? /*#__PURE__*/React.createElement("button", {
+    onClick: () => setIdx(idx + 1),
+    className: "flex-1 min-w-[170px] bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft hover:scale-[1.02] active:scale-95 transition"
+  }, "\u0421\u043B\u0435\u0434\u0443\u044E\u0449\u0430\u044F \u0437\u0430\u0434\u0430\u0447\u0430 \u2192") : /*#__PURE__*/React.createElement("button", {
+    onClick: onStats,
+    className: "flex-1 min-w-[170px] bg-emerald-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft hover:scale-[1.02] active:scale-95 transition"
+  }, "\uD83C\uDFC1 \u0417\u0430\u0432\u0435\u0440\u0448\u0438\u0442\u044C \xB7 \u0441\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430")), isExam && idx < queue.length - 1 && /*#__PURE__*/React.createElement("button", {
+    onClick: () => setIdx(idx + 1),
+    className: "flex-1 min-w-[170px] bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft hover:scale-[1.02] active:scale-95 transition"
+  }, "\u0414\u0430\u043B\u0435\u0435 \u2192 ", /*#__PURE__*/React.createElement("span", {
+    className: "opacity-70 text-xs"
+  }, "(\u043E\u0442\u0432\u0435\u0447\u0435\u043D\u043E ", answeredCount, "/", queue.length, ")")), isExam && idx === queue.length - 1 && /*#__PURE__*/React.createElement("button", {
+    onClick: () => finishExam(false),
+    disabled: busy,
+    className: "flex-1 min-w-[170px] bg-rose-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft hover:scale-[1.02] active:scale-95 transition disabled:opacity-50"
+  }, busy ? 'Проверяем…' : `Завершить экзамен (${answeredCount}/${queue.length} отвечено)`)), isExam && /*#__PURE__*/React.createElement("button", {
+    onClick: () => finishExam(false),
+    disabled: busy,
+    className: "w-full mt-3 text-sm font-extrabold text-rose-600 dark:text-rose-400 hover:underline py-2"
+  }, "\u0417\u0430\u0432\u0435\u0440\u0448\u0438\u0442\u044C \u044D\u043A\u0437\u0430\u043C\u0435\u043D \u0434\u043E\u0441\u0440\u043E\u0447\u043D\u043E"), !isExam && !result && idx < queue.length - 1 && /*#__PURE__*/React.createElement("button", {
+    onClick: () => setIdx(idx + 1),
+    className: "w-full mt-2 text-sm font-extrabold text-slate-400 hover:text-indigo-600 py-2"
+  }, "\u041F\u0440\u043E\u043F\u0443\u0441\u0442\u0438\u0442\u044C \u0437\u0430\u0434\u0430\u0447\u0443 \u2192"));
+}
+function displayCorrect(task, res) {
+  const raw = res && res.correct_options !== undefined ? String(res.correct_options) : res && res.correct_answer !== undefined ? String(res.correct_answer) : String(task.correct_options !== undefined ? task.correct_options : task.answer || '');
+  const tt = taskTypeOf(task);
+  if (tt === 'single_choice' && task.options) {
+    const i = parseInt(raw, 10) - 1;
+    if (i >= 0 && task.options[i] !== undefined) return `${raw}. ${task.options[i]}`;
+    return raw;
+  }
+  if (tt === 'multi_choice' && task.options) {
+    const idxs = raw.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n));
+    if (idxs.length) return idxs.map(n => `${n}. ${task.options[n - 1] || ''}`).join('  ·  ');
+    return raw;
+  }
+  if (tt === 'numeric') return raw.replace('.', ',');
+  return raw;
+}
+
+/* ---------------- Stats ---------------- */
+function StatsView({
+  stats,
+  user,
+  setUser,
+  token,
+  reload,
+  showToast,
+  goHome,
+  onPricing
+}) {
+  const [nameDraft, setNameDraft] = useState(user || 'guest');
+  useEffect(() => setNameDraft(user || 'guest'), [user]);
+  const reset = async () => {
+    if (!window.confirm(`Сбросить всю статистику пользователя «${user}»?`)) return;
+    try {
+      await api('/api/reset-stats', {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify({
+          user
+        })
+      });
+      showToast('Статистика сброшена');
+      reload();
+    } catch (e) {
+      showToast(e.message);
+    }
+  };
+  if (!stats) return /*#__PURE__*/React.createElement("div", {
+    className: "py-20 text-center font-display font-bold text-slate-400"
+  }, "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043C \u0441\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0443\u2026");
+  const cards = [['✅', stats.mastered || 0, 'задач решено верно\n(из пройденных)'], ['🎯', (stats.percent || 0) + '%', 'точность ответов'], ['✍️', stats.total_attempts || 0, 'всего попыток'], ['🏆', stats.unique_solved || 0, 'задач хотя бы раз\nрешено верно']];
+  return /*#__PURE__*/React.createElement("div", {
+    className: "space-y-6 fade-up"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap items-end justify-between gap-3"
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h1", {
+    className: "font-display font-black text-2xl sm:text-3xl"
+  }, "\u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430"), /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-500 dark:text-slate-400 font-semibold mt-1"
+  }, "\u041F\u0440\u043E\u0444\u0438\u043B\u044C: ", /*#__PURE__*/React.createElement("b", {
+    className: "text-indigo-600 dark:text-indigo-400"
+  }, user), stats.limits && (stats.limits.unlimited ? /*#__PURE__*/React.createElement("span", {
+    className: "text-amber-600 dark:text-amber-400 font-extrabold"
+  }, " \xB7 \uD83D\uDC51 \u0431\u0435\u0437 \u043B\u0438\u043C\u0438\u0442\u0430") : /*#__PURE__*/React.createElement("span", null, " \xB7 \u0441\u0435\u0433\u043E\u0434\u043D\u044F \u0431\u0435\u0441\u043F\u043B\u0430\u0442\u043D\u043E ", stats.limits.used_today, " \u0438\u0437 ", stats.limits.limit, " ", /*#__PURE__*/React.createElement("button", {
+    onClick: onPricing,
+    className: "text-indigo-600 dark:text-indigo-400 font-extrabold hover:underline"
+  }, "\xB7 Premium"))))), /*#__PURE__*/React.createElement("div", {
+    className: "flex gap-2"
+  }, /*#__PURE__*/React.createElement("input", {
+    value: nameDraft,
+    onChange: e => setNameDraft(e.target.value),
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2.5 font-bold outline-none focus:ring-2 ring-indigo-500 w-40"
+  }), /*#__PURE__*/React.createElement("button", {
+    onClick: () => setUser(nameDraft.trim() || 'guest'),
+    className: "bg-indigo-600 text-white font-extrabold px-4 rounded-xl active:scale-95 transition"
+  }, "\u0421\u043C\u0435\u043D\u0438\u0442\u044C"), /*#__PURE__*/React.createElement("button", {
+    onClick: reset,
+    className: "bg-rose-50 dark:bg-rose-950 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900 font-extrabold px-4 rounded-xl active:scale-95 transition"
+  }, "\u0421\u0431\u0440\u043E\u0441\u0438\u0442\u044C"))), /*#__PURE__*/React.createElement("div", {
+    className: "grid grid-cols-2 lg:grid-cols-4 gap-4"
+  }, cards.map(([ic, v, l], i) => /*#__PURE__*/React.createElement("div", {
+    key: i,
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 text-center shadow-sm"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-3xl"
+  }, ic), /*#__PURE__*/React.createElement("div", {
+    className: "font-display font-black text-3xl mt-1.5"
+  }, v), /*#__PURE__*/React.createElement("div", {
+    className: "text-xs font-bold text-slate-400 mt-1 whitespace-pre-line leading-snug"
+  }, l)))), /*#__PURE__*/React.createElement("div", {
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7"
+  }, /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-bold text-lg"
+  }, "\u041F\u043E \u0440\u0430\u0437\u0434\u0435\u043B\u0430\u043C"), /*#__PURE__*/React.createElement("div", {
+    className: "space-y-4 mt-4"
+  }, (stats.per_section || []).map(s => /*#__PURE__*/React.createElement("div", {
+    key: s.section_id
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex justify-between text-sm font-bold gap-3"
+  }, /*#__PURE__*/React.createElement("span", null, s.icon, " ", s.name), /*#__PURE__*/React.createElement("span", {
+    className: "text-slate-400 shrink-0"
+  }, s.correct, "/", s.attempts, " \xB7 ", s.percent, "%")), /*#__PURE__*/React.createElement("div", {
+    className: "h-3 bg-slate-100 dark:bg-slate-800 rounded-full mt-1.5 overflow-hidden"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "h-full bg-gradient-to-r from-indigo-500 to-violet-500 rounded-full transition-all duration-700",
+    style: {
+      width: (s.percent || 0) + '%'
+    }
+  }))))), !stats.total_attempts && /*#__PURE__*/React.createElement("div", {
+    className: "mt-6 text-center bg-indigo-50 dark:bg-indigo-950/50 rounded-2xl p-5"
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "font-bold"
+  }, "\u041F\u043E\u043A\u0430 \u043F\u0443\u0441\u0442\u043E \u2014 \u0440\u0435\u0448\u0438\u0442\u0435 \u043F\u0435\u0440\u0432\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443!"), /*#__PURE__*/React.createElement("button", {
+    onClick: goHome,
+    className: "mt-3 bg-indigo-600 text-white font-extrabold px-5 py-2.5 rounded-xl active:scale-95 transition"
+  }, "\u041A \u0437\u0430\u0434\u0430\u043D\u0438\u044F\u043C \u2192"))), !!(stats.history || []).length && /*#__PURE__*/React.createElement("div", {
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7 overflow-x-auto"
+  }, /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-bold text-lg mb-4"
+  }, "\u0418\u0441\u0442\u043E\u0440\u0438\u044F \u043F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0445 \u043F\u043E\u043F\u044B\u0442\u043E\u043A"), /*#__PURE__*/React.createElement("table", {
+    className: "w-full text-sm min-w-[640px]"
+  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", {
+    className: "text-left text-slate-400 border-b border-slate-100 dark:border-slate-800"
+  }, ['Дата', 'Задача', 'Режим', 'Ответ', 'Итог'].map(h => /*#__PURE__*/React.createElement("th", {
+    key: h,
+    className: "py-2.5 pr-4 font-extrabold text-xs uppercase tracking-wide"
+  }, h)))), /*#__PURE__*/React.createElement("tbody", null, stats.history.map(h => /*#__PURE__*/React.createElement("tr", {
+    key: h.id,
+    className: "border-b border-slate-50 dark:border-slate-800/60 font-medium"
+  }, /*#__PURE__*/React.createElement("td", {
+    className: "py-2.5 pr-4 text-slate-400 whitespace-nowrap"
+  }, new Date(h.created_at).toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit'
+  })), /*#__PURE__*/React.createElement("td", {
+    className: "py-2.5 pr-4 max-w-[280px]"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "line-clamp-2"
+  }, h.question || '№' + h.task_id), /*#__PURE__*/React.createElement("span", {
+    className: "text-xs text-slate-400"
+  }, "\u0415\u0413\u042D \u2116", h.exam_number, " \xB7 ", h.topic || '')), /*#__PURE__*/React.createElement("td", {
+    className: "py-2.5 pr-4"
+  }, h.mode === 'exam' ? '📝 Экзамен' : '🎓 Тренировка'), /*#__PURE__*/React.createElement("td", {
+    className: "py-2.5 pr-4 font-bold"
+  }, h.user_answer || '—'), /*#__PURE__*/React.createElement("td", {
+    className: "py-2.5"
+  }, h.is_correct ? /*#__PURE__*/React.createElement("span", {
+    className: "bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 px-2 py-1 rounded-full text-xs font-extrabold"
+  }, "\u2713 \u0432\u0435\u0440\u043D\u043E") : /*#__PURE__*/React.createElement("span", {
+    className: "bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 px-2 py-1 rounded-full text-xs font-extrabold"
+  }, "\u2717 \u043D\u0435\u0442"))))))));
+}
+
+/* ---------------- Auth ---------------- */
+function AuthModal({
+  onClose,
+  onSuccess,
+  showToast
+}) {
+  const [mode, setMode] = useState('login'); // login | register
+  const [name, setName] = useState('');
+  const [password, setPassword] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async e => {
+    e.preventDefault();
+    setErr('');
+    setBusy(true);
+    try {
+      const path = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
+      const d = await api(path, {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          password
+        })
+      });
+      onSuccess(d.token, d.user);
+      if (mode === 'register') showToast(d.user.role === 'admin' ? 'Аккаунт создан! Вы первый пользователь — вам выдана роль администратора.' : 'Аккаунт создан!');
+    } catch (ex) {
+      setErr(ex.message);
+    }
+    setBusy(false);
+  };
+  const inp = "w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3.5 font-bold outline-none focus:ring-2 ring-indigo-500 mt-1.5";
+  return /*#__PURE__*/React.createElement("div", {
+    className: "fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm grid place-items-center px-4",
+    onClick: onClose
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "pop-in w-full max-w-md bg-white dark:bg-slate-900 rounded-[28px] p-6 sm:p-8 shadow-2xl",
+    onClick: e => e.stopPropagation()
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-start justify-between"
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-black text-2xl"
+  }, mode === 'login' ? 'С возвращением' : 'Создать аккаунт'), /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-slate-500 dark:text-slate-400 font-semibold mt-1"
+  }, mode === 'login' ? 'Войдите, чтобы продолжить с того же места.' : 'Статистика, лимиты и Premium привяжутся к аккаунту.')), /*#__PURE__*/React.createElement("button", {
+    onClick: onClose,
+    className: "w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 font-extrabold shrink-0 active:scale-90 transition"
+  }, "\u2715")), /*#__PURE__*/React.createElement("div", {
+    className: "grid grid-cols-2 gap-2 bg-slate-100 dark:bg-slate-800 rounded-2xl p-1.5 mt-5 text-sm font-extrabold text-center"
+  }, [['login', 'Вход'], ['register', 'Регистрация']].map(([m, l]) => /*#__PURE__*/React.createElement("button", {
+    key: m,
+    type: "button",
+    onClick: () => {
+      setMode(m);
+      setErr('');
+    },
+    className: `py-2.5 rounded-xl transition ${mode === m ? 'bg-white dark:bg-slate-900 shadow text-indigo-700 dark:text-indigo-300' : 'text-slate-500'}`
+  }, l))), /*#__PURE__*/React.createElement("form", {
+    onSubmit: submit,
+    className: "mt-4 space-y-3"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
+  }, "\u0418\u043C\u044F \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044F"), /*#__PURE__*/React.createElement("input", {
+    value: name,
+    onChange: e => setName(e.target.value),
+    required: true,
+    minLength: 2,
+    placeholder: "\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: anna",
+    className: inp,
+    autoFocus: true
+  })), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
+  }, "\u041F\u0430\u0440\u043E\u043B\u044C"), /*#__PURE__*/React.createElement("input", {
+    type: "password",
+    value: password,
+    onChange: e => setPassword(e.target.value),
+    required: true,
+    minLength: 4,
+    placeholder: "\u041C\u0438\u043D\u0438\u043C\u0443\u043C 4 \u0441\u0438\u043C\u0432\u043E\u043B\u0430",
+    className: inp
+  })), err && /*#__PURE__*/React.createElement("div", {
+    className: "bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 text-sm font-bold rounded-2xl px-4 py-3 fade-up"
+  }, err), /*#__PURE__*/React.createElement("button", {
+    disabled: busy,
+    className: "w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft hover:scale-[1.01] active:scale-95 transition disabled:opacity-50"
+  }, busy ? 'Проверяем…' : mode === 'login' ? 'Войти' : 'Зарегистрироваться')), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-slate-400 font-semibold mt-4 text-center"
+  }, "\u041F\u0435\u0440\u0432\u044B\u0439 \u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u0439 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C \u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0441\u044F \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u043E\u043C \u0438 \u043C\u043E\u0436\u0435\u0442 \u0432\u0440\u0443\u0447\u043D\u0443\u044E \u0432\u043A\u043B\u044E\u0447\u0430\u0442\u044C Premium \u0434\u0440\u0443\u0433\u0438\u043C \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430\u043C \u0432 \u0430\u0434\u043C\u0438\u043D\u043A\u0435.")));
+}
+
+/* ---------------- Pricing ---------------- */
+function PricingView({
+  me,
+  token,
+  showToast,
+  onOpenAuth,
+  onActivated,
+  goHome
+}) {
+  const [plan, setPlan] = useState(null); // выбранный платный тариф
+  const [stage, setStage] = useState('pay'); // pay | stub | done
+  const [card, setCard] = useState({
+    num: '',
+    exp: '',
+    cvc: ''
+  });
+  const plans = [{
+    id: 'month',
+    name: 'Premium · месяц',
+    price: '299 ₽',
+    period: '30 дней',
+    badge: 'Популярный',
+    feats: ['Без лимита: любое число задач в день', 'Режим экзамена без ограничений', 'Вся статистика и история', 'Новые задачи по мере добавления']
+  }, {
+    id: 'year',
+    name: 'Premium · год',
+    price: '1 990 ₽',
+    period: '12 месяцев',
+    badge: 'Выгоднее на 45%',
+    feats: ['Всё из тарифа «месяц»', 'Цена — всего 166 ₽ в месяц', 'Цена зафиксирована на весь год', 'Приоритетная поддержка в чате (демо)']
+  }];
+  const openPay = p => {
+    setPlan(p);
+    setStage('pay');
+    setCard({
+      num: '',
+      exp: '',
+      cvc: ''
+    });
+  };
+  const payStub = e => {
+    e.preventDefault();
+    setStage('stub');
+  };
+  const demoActivate = async () => {
+    try {
+      await api('/api/premium/demo-activate', {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify({
+          plan: plan && plan.id
+        })
+      });
+      setStage('done');
+      onActivated && onActivated();
+      showToast('👑 Premium активирован (демо-доступ включён)');
+    } catch (ex) {
+      showToast(ex.message);
+    }
+  };
+  const inp = "w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-3 font-bold outline-none focus:ring-2 ring-amber-500 mt-1";
+  return /*#__PURE__*/React.createElement("div", {
+    className: "space-y-8 fade-up"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-center max-w-2xl mx-auto"
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "text-xs font-display tracking-[0.25em] uppercase text-amber-600 dark:text-amber-400 font-bold"
+  }, "/pricing"), /*#__PURE__*/React.createElement("h1", {
+    className: "font-display font-black text-3xl sm:text-4xl mt-2"
+  }, "\u0422\u0430\u0440\u0438\u0444\u044B"), /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-500 dark:text-slate-400 font-semibold mt-3"
+  }, "\u0411\u0435\u0441\u043F\u043B\u0430\u0442\u043D\u043E \u2014 10 \u0437\u0430\u0434\u0430\u0447 \u0432 \u043A\u0430\u0436\u0434\u044B\u0439 \u0434\u0435\u043D\u044C. \u0421 Premium \u043B\u0438\u043C\u0438\u0442\u0430 \u043D\u0435\u0442 \u0432\u043E\u043E\u0431\u0449\u0435: \u043D\u0438 \u0432 \u0442\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0435, \u043D\u0438 \u0432 \u044D\u043A\u0437\u0430\u043C\u0435\u043D\u0435. \u041E\u043F\u043B\u0430\u0442\u0430 \u043F\u043E\u043A\u0430 \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442 \u0432 \u0434\u0435\u043C\u043E-\u0440\u0435\u0436\u0438\u043C\u0435 (\u043F\u043B\u0430\u0442\u0451\u0436\u043D\u044B\u0439 \u0448\u043B\u044E\u0437 \u0435\u0449\u0451 \u043D\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D)."), me && me.is_premium && /*#__PURE__*/React.createElement("p", {
+    className: "inline-block mt-4 bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 font-extrabold text-sm px-4 py-2 rounded-full"
+  }, "\uD83D\uDC51 \u0423 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430 \xAB", me.name, "\xBB \u0443\u0436\u0435 \u0430\u043A\u0442\u0438\u0432\u0435\u043D Premium")), /*#__PURE__*/React.createElement("div", {
+    className: "grid md:grid-cols-3 gap-4 items-stretch max-w-5xl mx-auto"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[28px] p-6 flex flex-col"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "font-display font-bold"
+  }, "\u0411\u0435\u0441\u043F\u043B\u0430\u0442\u043D\u044B\u0439"), /*#__PURE__*/React.createElement("div", {
+    className: "font-display font-black text-4xl mt-3"
+  }, "0 \u20BD"), /*#__PURE__*/React.createElement("ul", {
+    className: "text-sm font-semibold text-slate-500 dark:text-slate-400 space-y-2.5 mt-5 flex-1"
+  }, /*#__PURE__*/React.createElement("li", null, "\u2713 10 \u0437\u0430\u0434\u0430\u0447 \u0432 \u0434\u0435\u043D\u044C"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u0412\u0441\u0435 6 \u0440\u0430\u0437\u0434\u0435\u043B\u043E\u0432 \u0438 \u043D\u043E\u043C\u0435\u0440\u0430 1\u201330"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430 \u0441 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430\u043C\u0438"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u042D\u043A\u0437\u0430\u043C\u0435\u043D \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430 \u0438 \u0438\u0441\u0442\u043E\u0440\u0438\u044F")), /*#__PURE__*/React.createElement("button", {
+    onClick: goHome,
+    className: "mt-6 w-full bg-slate-100 dark:bg-slate-800 font-extrabold py-3.5 rounded-2xl active:scale-95 transition"
+  }, me && !me.is_premium ? 'Ваш текущий план' : 'Начать бесплатно')), plans.map(p => /*#__PURE__*/React.createElement("div", {
+    key: p.id,
+    className: "relative bg-white dark:bg-slate-900 border-2 border-amber-400 dark:border-amber-600 rounded-[28px] p-6 flex flex-col shadow-soft"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "absolute -top-3 left-6 bg-gradient-to-r from-amber-500 to-orange-500 text-white text-[11px] font-extrabold px-3 py-1 rounded-full"
+  }, p.badge), /*#__PURE__*/React.createElement("div", {
+    className: "font-display font-bold"
+  }, "\uD83D\uDC51 ", p.name), /*#__PURE__*/React.createElement("div", {
+    className: "font-display font-black text-4xl mt-3"
+  }, p.price, /*#__PURE__*/React.createElement("span", {
+    className: "text-base font-sans font-bold text-slate-400"
+  }, " / ", p.period)), /*#__PURE__*/React.createElement("ul", {
+    className: "text-sm font-semibold text-slate-600 dark:text-slate-300 space-y-2.5 mt-5 flex-1"
+  }, p.feats.map(f => /*#__PURE__*/React.createElement("li", {
+    key: f
+  }, "\u2713 ", f))), /*#__PURE__*/React.createElement("button", {
+    onClick: () => openPay(p),
+    className: "mt-6 w-full bg-gradient-to-r from-amber-500 to-orange-500 text-white font-display font-bold py-3.5 rounded-2xl shadow-lg hover:scale-[1.02] active:scale-95 transition"
+  }, "\u041E\u043F\u043B\u0430\u0442\u0438\u0442\u044C ", p.price), /*#__PURE__*/React.createElement("p", {
+    className: "text-[11px] text-slate-400 font-semibold text-center mt-2.5"
+  }, "\u0414\u0435\u043C\u043E: \u0440\u0435\u0430\u043B\u044C\u043D\u043E\u0435 \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u0435 \u043D\u0435 \u043F\u0440\u043E\u0438\u0437\u0432\u043E\u0434\u0438\u0442\u0441\u044F")))), /*#__PURE__*/React.createElement("p", {
+    className: "text-center text-sm text-slate-400 font-semibold"
+  }, "\u0410\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440 \u043C\u043E\u0436\u0435\u0442 \u0432\u0440\u0443\u0447\u043D\u0443\u044E \u0432\u043A\u043B\u044E\u0447\u0438\u0442\u044C Premium \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0443 \u0432 \u0440\u0430\u0437\u0434\u0435\u043B\u0435 \xAB\u0410\u0434\u043C\u0438\u043D\u043A\u0430\xBB \u2192 \xAB\u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0438\xBB."), plan && /*#__PURE__*/React.createElement("div", {
+    className: "fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm grid place-items-center px-4",
+    onClick: () => setPlan(null)
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "pop-in w-full max-w-md bg-white dark:bg-slate-900 rounded-[28px] p-6 sm:p-8 shadow-2xl",
+    onClick: e => e.stopPropagation()
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-start justify-between gap-3"
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-black text-xl"
+  }, "\uD83D\uDC51 ", plan.name, " \u2014 ", plan.price), /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-slate-500 dark:text-slate-400 font-semibold mt-1"
+  }, stage === 'pay' ? 'Оплата картой (демо-форма)' : stage === 'stub' ? 'Платёж — заглушка' : 'Готово!')), /*#__PURE__*/React.createElement("button", {
+    onClick: () => setPlan(null),
+    className: "w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 font-extrabold shrink-0 active:scale-90 transition"
+  }, "\u2715")), !me ? /*#__PURE__*/React.createElement("div", {
+    className: "mt-5 bg-indigo-50 dark:bg-indigo-950/50 rounded-2xl p-4 text-sm font-semibold fade-up"
+  }, "\u0427\u0442\u043E\u0431\u044B \u043E\u0444\u043E\u0440\u043C\u0438\u0442\u044C \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0443, \u0441\u043D\u0430\u0447\u0430\u043B\u0430 ", /*#__PURE__*/React.createElement("b", null, "\u0432\u043E\u0439\u0434\u0438\u0442\u0435 \u0438\u043B\u0438 \u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u0443\u0439\u0442\u0435\u0441\u044C"), ": Premium \u043F\u0440\u0438\u0432\u044F\u0437\u044B\u0432\u0430\u0435\u0442\u0441\u044F \u043A \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0443.") : stage === 'pay' ? /*#__PURE__*/React.createElement("form", {
+    onSubmit: payStub,
+    className: "mt-5 space-y-3 fade-up"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
+  }, "\u041D\u043E\u043C\u0435\u0440 \u043A\u0430\u0440\u0442\u044B"), /*#__PURE__*/React.createElement("input", {
+    value: card.num,
+    onChange: e => setCard({
+      ...card,
+      num: e.target.value
+    }),
+    required: true,
+    placeholder: "4242 4242 4242 4242",
+    inputMode: "numeric",
+    className: inp
+  })), /*#__PURE__*/React.createElement("div", {
+    className: "grid grid-cols-2 gap-3"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
+  }, "\u0421\u0440\u043E\u043A"), /*#__PURE__*/React.createElement("input", {
+    value: card.exp,
+    onChange: e => setCard({
+      ...card,
+      exp: e.target.value
+    }),
+    required: true,
+    placeholder: "12/28",
+    className: inp
+  })), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
+  }, "CVC"), /*#__PURE__*/React.createElement("input", {
+    value: card.cvc,
+    onChange: e => setCard({
+      ...card,
+      cvc: e.target.value
+    }),
+    required: true,
+    placeholder: "123",
+    inputMode: "numeric",
+    className: inp
+  }))), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-slate-400 font-semibold"
+  }, "\u042D\u0442\u043E \u0434\u0435\u043C\u043E\u043D\u0441\u0442\u0440\u0430\u0446\u0438\u043E\u043D\u043D\u0430\u044F \u0444\u043E\u0440\u043C\u0430: \u0434\u0430\u043D\u043D\u044B\u0435 \u043D\u0438\u043A\u0443\u0434\u0430 \u043D\u0435 \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u044F\u044E\u0442\u0441\u044F \u0438 \u043D\u0435 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u044E\u0442\u0441\u044F."), /*#__PURE__*/React.createElement("button", {
+    className: "w-full bg-gradient-to-r from-amber-500 to-orange-500 text-white font-display font-bold py-3.5 rounded-2xl shadow-lg hover:scale-[1.01] active:scale-95 transition"
+  }, "\u041E\u043F\u043B\u0430\u0442\u0438\u0442\u044C ", plan.price)) : stage === 'stub' ? /*#__PURE__*/React.createElement("div", {
+    className: "mt-5 fade-up"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 rounded-2xl p-4 text-sm font-semibold"
+  }, "\uD83E\uDDEA \u041F\u043B\u0430\u0442\u0451\u0436\u043D\u044B\u0439 \u0448\u043B\u044E\u0437 \u0435\u0449\u0451 \u043D\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D \u2014 \u044D\u0442\u043E \u043C\u043E\u0434\u0430\u043B\u043A\u0430-\u0437\u0430\u0433\u043B\u0443\u0448\u043A\u0430, \u0441\u043F\u0438\u0441\u0430\u043D\u0438\u0435 \u043D\u0435 \u043F\u0440\u043E\u0438\u0437\u043E\u0448\u043B\u043E. \u0414\u043B\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438 \u0438\u043D\u0442\u0435\u0440\u0444\u0435\u0439\u0441\u0430 \u043C\u043E\u0436\u043D\u043E \u0432\u043A\u043B\u044E\u0447\u0438\u0442\u044C ", /*#__PURE__*/React.createElement("b", null, "\u0434\u0435\u043C\u043E-\u0434\u043E\u0441\u0442\u0443\u043F"), " \u043D\u0430 \u0430\u043A\u043A\u0430\u0443\u043D\u0442 \xAB", me.name, "\xBB (\u0432 \u0440\u0435\u0430\u043B\u044C\u043D\u043E\u043C \u043F\u0440\u043E\u0434\u0435 \u0437\u0434\u0435\u0441\u044C \u0431\u0443\u0434\u0435\u0442 \u043F\u0435\u0440\u0435\u0445\u043E\u0434 \u043D\u0430 \u043F\u043B\u0430\u0442\u0451\u0436\u043D\u0443\u044E \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u0443 \u0431\u0430\u043D\u043A\u0430)."), /*#__PURE__*/React.createElement("button", {
+    onClick: demoActivate,
+    className: "mt-4 w-full bg-gradient-to-r from-amber-500 to-orange-500 text-white font-display font-bold py-3.5 rounded-2xl shadow-lg active:scale-95 transition"
+  }, "\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u0434\u0435\u043C\u043E-\u0434\u043E\u0441\u0442\u0443\u043F \uD83D\uDC51"), /*#__PURE__*/React.createElement("button", {
+    onClick: () => setPlan(null),
+    className: "mt-2 w-full text-sm font-extrabold text-slate-400 hover:text-slate-600 py-2"
+  }, "\u041E\u0442\u043C\u0435\u043D\u0430")) : /*#__PURE__*/React.createElement("div", {
+    className: "mt-5 text-center fade-up"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-6xl"
+  }, "\uD83D\uDC51"), /*#__PURE__*/React.createElement("p", {
+    className: "font-display font-bold text-xl mt-3"
+  }, "Premium \u0430\u043A\u0442\u0438\u0432\u0438\u0440\u043E\u0432\u0430\u043D!"), /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-slate-500 dark:text-slate-400 font-semibold mt-2"
+  }, "\u0414\u043D\u0435\u0432\u043D\u043E\u0439 \u043B\u0438\u043C\u0438\u0442 \u0441\u043D\u044F\u0442 \u0434\u043B\u044F \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430 \xAB", me.name, "\xBB. \u041F\u0440\u0438\u044F\u0442\u043D\u043E\u0439 \u043F\u043E\u0434\u0433\u043E\u0442\u043E\u0432\u043A\u0438 \u043A \u0415\u0413\u042D!"), /*#__PURE__*/React.createElement("button", {
+    onClick: () => {
+      setPlan(null);
+      goHome();
+    },
+    className: "mt-5 w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft active:scale-95 transition"
+  }, "\u041A \u0437\u0430\u0434\u0430\u043D\u0438\u044F\u043C \u2192")), !me && /*#__PURE__*/React.createElement("button", {
+    onClick: () => {
+      setPlan(null);
+      onOpenAuth();
+    },
+    className: "mt-4 w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft active:scale-95 transition"
+  }, "\u0412\u043E\u0439\u0442\u0438 / \u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u0442\u044C\u0441\u044F"))));
+}
+
+/* ---------------- Admin ---------------- */
+function AdminView({
+  sections,
+  showToast,
+  me,
+  authToken,
+  onOpenAuth
+}) {
+  const [form, setForm] = useState({
+    section_id: '',
+    exam_number: 1,
+    type: 'numeric',
+    difficulty: 1,
+    topic: '',
+    question: '',
+    optionsText: '',
+    answer: '',
+    unit: '',
+    solution: '',
+    hint: '',
+    tolerance: '0.02'
+  });
+  const [token, setToken] = useState(() => {
+    try {
+      return localStorage.getItem('pt_admin_token') || '';
+    } catch (e) {
+      return '';
+    }
+  });
+  const [mine, setMine] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [users, setUsers] = useState(null);
+  const isAdmin = !!(me && me.role === 'admin');
+  const loadMine = async () => {
+    try {
+      const all = await api('/api/tasks?limit=500');
+      setMine(all.filter(t => t.source === 'admin' || t.source === 'flagship' || t.source === 'choice_example'));
+    } catch (e) {}
+  };
+  useEffect(() => {
+    loadMine();
+  }, []);
+  const loadUsers = async () => {
+    try {
+      const u = await api('/api/admin/users', {
+        headers: authHeaders(authToken)
+      });
+      setUsers(u);
+    } catch (e) {
+      setUsers([]);
+    }
+  };
+  useEffect(() => {
+    if (isAdmin) loadUsers();
+  }, [isAdmin, authToken]);
+  const adminUpdateUser = async (uid, patch) => {
+    try {
+      await api(`/api/admin/users/${uid}`, {
+        method: 'POST',
+        headers: authHeaders(authToken),
+        body: JSON.stringify(patch)
+      });
+      showToast('Пользователь обновлён');
+      loadUsers();
+    } catch (ex) {
+      showToast(ex.message);
+    }
+  };
+  const set = (k, v) => setForm(p => ({
+    ...p,
+    [k]: v
+  }));
+  const submit = async e => {
+    e.preventDefault();
+    if (!form.section_id) {
+      showToast('Выберите раздел');
+      return;
+    }
+    if (!form.question.trim() || !form.answer.trim()) {
+      showToast('Заполните условие и правильный ответ');
+      return;
+    }
+    const options = form.optionsText.split('\n').map(s => s.trim()).filter(Boolean);
+    if ((form.type === 'single_choice' || form.type === 'multi_choice') && options.length < 2) {
+      showToast('Для тестовых типов укажите варианты — каждый с новой строки');
+      return;
+    }
+    setBusy(true);
+    try {
+      try {
+        localStorage.setItem('pt_admin_token', token);
+      } catch (err) {}
+      const payload = {
+        ...form,
+        task_type: form.type,
+        correct_options: form.answer,
+        section_id: +form.section_id,
+        exam_number: +form.exam_number,
+        difficulty: +form.difficulty,
+        tolerance: parseFloat(String(form.tolerance).replace(',', '.')) || 0.02,
+        options: options.length ? options : null
+      };
+      const hdrs = {
+        ...(token ? {
+          'X-Admin-Token': token
+        } : {}),
+        ...authHeaders(authToken)
+      };
+      const r = await api('/api/tasks', {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify(payload)
+      });
+      showToast(`Задача добавлена (id ${r.id}) и сразу доступна в тренажёре!`);
+      setForm({
+        section_id: '',
+        exam_number: 1,
+        type: 'numeric',
+        difficulty: 1,
+        topic: '',
+        question: '',
+        optionsText: '',
+        answer: '',
+        unit: '',
+        solution: '',
+        hint: '',
+        tolerance: '0.02'
+      });
+      loadMine();
+    } catch (err) {
+      showToast(err.message);
+    }
+    setBusy(false);
+  };
+  const del = async id => {
+    if (!window.confirm('Удалить задачу безвозвратно?')) return;
+    try {
+      await api(`/api/tasks/${id}`, {
+        method: 'DELETE',
+        headers: {
+          ...(token ? {
+            'X-Admin-Token': token
+          } : {}),
+          ...authHeaders(authToken)
+        }
+      });
+      showToast('Задача удалена');
+      loadMine();
+    } catch (e) {
+      showToast(e.message);
+    }
+  };
+  const inp = "w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-3 font-semibold outline-none focus:ring-2 ring-indigo-500";
+  const lbl = "text-xs font-extrabold uppercase tracking-wide text-slate-400";
+  return /*#__PURE__*/React.createElement("div", {
+    className: "max-w-4xl mx-auto space-y-6 fade-up"
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h1", {
+    className: "font-display font-black text-2xl sm:text-3xl"
+  }, "\u0410\u0434\u043C\u0438\u043D-\u043F\u0430\u043D\u0435\u043B\u044C"), /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-500 dark:text-slate-400 font-semibold mt-1"
+  }, "\u0414\u043E\u0431\u0430\u0432\u043B\u044F\u0439\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 \u0432 \u0431\u0430\u043D\u043A, \u0432\u0440\u0443\u0447\u043D\u0443\u044E \u0432\u043A\u043B\u044E\u0447\u0430\u0439\u0442\u0435 Premium \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044F\u043C \u0438 \u0443\u043F\u0440\u0430\u0432\u043B\u044F\u0439\u0442\u0435 \u0440\u043E\u043B\u044F\u043C\u0438. \u0414\u043B\u044F \u0437\u0430\u0434\u0430\u0447 \u0442\u0430\u043A\u0436\u0435 \u043F\u043E\u0434\u0445\u043E\u0434\u0438\u0442 \u0442\u043E\u043A\u0435\u043D ADMIN_TOKEN, \u0435\u0441\u043B\u0438 \u043E\u043D \u0437\u0430\u0434\u0430\u043D \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435.")), /*#__PURE__*/React.createElement("div", {
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7 shadow-sm"
+  }, /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-bold text-lg"
+  }, "\uD83D\uDC65 \u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0438 \u0438 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438"), isAdmin ? users === null ? /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-400 font-semibold text-sm mt-3"
+  }, "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043C \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0435\u0439\u2026") : !users.length ? /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-400 font-semibold text-sm mt-3"
+  }, "\u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0435\u0439 \u043F\u043E\u043A\u0430 \u043D\u0435\u0442.") : /*#__PURE__*/React.createElement("div", {
+    className: "overflow-x-auto mt-4"
+  }, /*#__PURE__*/React.createElement("table", {
+    className: "w-full text-sm min-w-[640px]"
+  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", {
+    className: "text-left text-slate-400 border-b border-slate-100 dark:border-slate-800"
+  }, ['Пользователь', 'Роль', 'Premium', 'Сегодня', 'Действия'].map(h => /*#__PURE__*/React.createElement("th", {
+    key: h,
+    className: "py-2.5 pr-4 font-extrabold text-xs uppercase tracking-wide"
+  }, h)))), /*#__PURE__*/React.createElement("tbody", null, users.map(u => /*#__PURE__*/React.createElement("tr", {
+    key: u.id,
+    className: "border-b border-slate-50 dark:border-slate-800/60 font-semibold"
+  }, /*#__PURE__*/React.createElement("td", {
+    className: "py-3 pr-4"
+  }, /*#__PURE__*/React.createElement("b", null, u.name), u.is_premium && /*#__PURE__*/React.createElement("span", {
+    className: "text-amber-500"
+  }, " \uD83D\uDC51"), /*#__PURE__*/React.createElement("span", {
+    className: "block text-xs text-slate-400 font-bold"
+  }, u.has_password ? 'аккаунт с паролем' : 'без пароля (гость)')), /*#__PURE__*/React.createElement("td", {
+    className: "py-3 pr-4"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: `px-2 py-1 rounded-full text-xs font-extrabold ${u.role === 'admin' ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'}`
+  }, u.role)), /*#__PURE__*/React.createElement("td", {
+    className: "py-3 pr-4"
+  }, u.is_premium ? /*#__PURE__*/React.createElement("span", {
+    className: "bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 px-2 py-1 rounded-full text-xs font-extrabold"
+  }, "\uD83D\uDC51 Premium") : /*#__PURE__*/React.createElement("span", {
+    className: "text-slate-400 text-xs font-extrabold"
+  }, "\u043D\u0435\u0442")), /*#__PURE__*/React.createElement("td", {
+    className: "py-3 pr-4 text-slate-500"
+  }, u.limits && !u.limits.unlimited ? `${u.limits.used_today}/${u.limits.limit}` : '∞'), /*#__PURE__*/React.createElement("td", {
+    className: "py-3"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap gap-1.5"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: () => adminUpdateUser(u.id, {
+      is_premium: !u.is_premium
+    }),
+    className: `text-xs font-extrabold px-2.5 py-1.5 rounded-lg active:scale-95 transition ${u.is_premium ? 'bg-slate-100 dark:bg-slate-800 text-slate-500' : 'bg-amber-500 text-white'}`
+  }, u.is_premium ? 'Снять Premium' : '👑 Включить Premium'), /*#__PURE__*/React.createElement("button", {
+    onClick: () => adminUpdateUser(u.id, {
+      role: u.role === 'admin' ? 'student' : 'admin'
+    }),
+    className: "text-xs font-extrabold px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 active:scale-95 transition"
+  }, u.role === 'admin' ? 'Сделать student' : 'Сделать admin')))))))) : /*#__PURE__*/React.createElement("div", {
+    className: "mt-3 bg-indigo-50 dark:bg-indigo-950/50 rounded-2xl p-4 text-sm font-semibold"
+  }, "\u0423\u043F\u0440\u0430\u0432\u043B\u0435\u043D\u0438\u0435 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0430\u043C\u0438 \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0443 \u0441 \u0440\u043E\u043B\u044C\u044E ", /*#__PURE__*/React.createElement("b", null, "admin"), ". ", me ? /*#__PURE__*/React.createElement(React.Fragment, null, "\u0412\u044B \u0432\u043E\u0448\u043B\u0438 \u043A\u0430\u043A \xAB", me.name, "\xBB (\u0440\u043E\u043B\u044C: ", me.role, ").") : /*#__PURE__*/React.createElement(React.Fragment, null, "\u0412\u044B \u043D\u0435 \u0432\u043E\u0448\u043B\u0438."), ' ', /*#__PURE__*/React.createElement("button", {
+    onClick: onOpenAuth,
+    className: "text-indigo-600 dark:text-indigo-400 font-extrabold hover:underline"
+  }, me ? 'Войти под админом' : 'Войти / зарегистрироваться'), /*#__PURE__*/React.createElement("span", {
+    className: "block text-xs text-slate-400 mt-2"
+  }, "\u041F\u0435\u0440\u0432\u044B\u0439 \u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u0439 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438 \u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0441\u044F \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u043E\u043C."))), /*#__PURE__*/React.createElement("form", {
+    onSubmit: submit,
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7 space-y-4 shadow-sm"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "grid sm:grid-cols-2 gap-4"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u0422\u043E\u043A\u0435\u043D \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u0430 (\u0435\u0441\u043B\u0438 \u0437\u0430\u0434\u0430\u043D)"), /*#__PURE__*/React.createElement("input", {
+    value: token,
+    onChange: e => setToken(e.target.value),
+    placeholder: "\u043D\u0435\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u043E",
+    className: inp + " mt-1.5"
+  })), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u0420\u0430\u0437\u0434\u0435\u043B *"), /*#__PURE__*/React.createElement("select", {
+    value: form.section_id,
+    onChange: e => set('section_id', e.target.value),
+    className: inp + " mt-1.5",
+    required: true
+  }, /*#__PURE__*/React.createElement("option", {
+    value: ""
+  }, "\u2014 \u0432\u044B\u0431\u0435\u0440\u0438\u0442\u0435 \u2014"), sections.map(s => /*#__PURE__*/React.createElement("option", {
+    key: s.id,
+    value: s.id
+  }, s.icon, " ", s.name))))), /*#__PURE__*/React.createElement("div", {
+    className: "grid grid-cols-2 sm:grid-cols-4 gap-4"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u041D\u043E\u043C\u0435\u0440 \u0415\u0413\u042D *"), /*#__PURE__*/React.createElement("select", {
+    value: form.exam_number,
+    onChange: e => set('exam_number', e.target.value),
+    className: inp + " mt-1.5"
+  }, Array.from({
+    length: 30
+  }, (_, i) => i + 1).map(n => /*#__PURE__*/React.createElement("option", {
+    key: n
+  }, n)))), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u0422\u0438\u043F \u043E\u0442\u0432\u0435\u0442\u0430 *"), /*#__PURE__*/React.createElement("select", {
+    value: form.type,
+    onChange: e => set('type', e.target.value),
+    className: inp + " mt-1.5"
+  }, /*#__PURE__*/React.createElement("option", {
+    value: "numeric"
+  }, "\u0427\u0438\u0441\u043B\u043E\u0432\u043E\u0439 (numeric)"), /*#__PURE__*/React.createElement("option", {
+    value: "single_choice"
+  }, "\u041E\u0434\u0438\u043D \u0432\u0430\u0440\u0438\u0430\u043D\u0442 (single_choice)"), /*#__PURE__*/React.createElement("option", {
+    value: "multi_choice"
+  }, "\u041D\u0435\u0441\u043A\u043E\u043B\u044C\u043A\u043E (multi_choice)"), /*#__PURE__*/React.createElement("option", {
+    value: "short"
+  }, "\u041A\u0440\u0430\u0442\u043A\u0438\u0439"))), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u0421\u043B\u043E\u0436\u043D\u043E\u0441\u0442\u044C"), /*#__PURE__*/React.createElement("select", {
+    value: form.difficulty,
+    onChange: e => set('difficulty', e.target.value),
+    className: inp + " mt-1.5"
+  }, /*#__PURE__*/React.createElement("option", {
+    value: 1
+  }, "\u2605 \u0411\u0430\u0437\u043E\u0432\u044B\u0439"), /*#__PURE__*/React.createElement("option", {
+    value: 2
+  }, "\u2605\u2605 \u041F\u043E\u0432\u044B\u0448\u0435\u043D\u043D\u044B\u0439"), /*#__PURE__*/React.createElement("option", {
+    value: 3
+  }, "\u2605\u2605\u2605 \u0412\u044B\u0441\u043E\u043A\u0438\u0439"))), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u0415\u0434\u0438\u043D\u0438\u0446\u0430 (\u0434\u043B\u044F \u0447\u0438\u0441\u0435\u043B)"), /*#__PURE__*/React.createElement("input", {
+    value: form.unit,
+    onChange: e => set('unit', e.target.value),
+    placeholder: "\u043C/\u0441",
+    className: inp + " mt-1.5"
+  }))), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u0422\u0435\u043C\u0430"), /*#__PURE__*/React.createElement("input", {
+    value: form.topic,
+    onChange: e => set('topic', e.target.value),
+    placeholder: "\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: \u0414\u0438\u043D\u0430\u043C\u0438\u043A\u0430. \u0412\u0442\u043E\u0440\u043E\u0439 \u0437\u0430\u043A\u043E\u043D \u041D\u044C\u044E\u0442\u043E\u043D\u0430",
+    className: inp + " mt-1.5"
+  })), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u0423\u0441\u043B\u043E\u0432\u0438\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 *"), /*#__PURE__*/React.createElement("textarea", {
+    value: form.question,
+    onChange: e => set('question', e.target.value),
+    rows: 4,
+    required: true,
+    placeholder: "\u041F\u043E\u043B\u043D\u044B\u0439 \u0442\u0435\u043A\u0441\u0442 \u0443\u0441\u043B\u043E\u0432\u0438\u044F\u2026",
+    className: inp + " mt-1.5"
+  })), (form.type === 'single_choice' || form.type === 'multi_choice') && /*#__PURE__*/React.createElement("label", {
+    className: "block fade-up"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u0412\u0430\u0440\u0438\u0430\u043D\u0442\u044B \u043E\u0442\u0432\u0435\u0442\u0430 \u2014 \u043A\u0430\u0436\u0434\u044B\u0439 \u0441 \u043D\u043E\u0432\u043E\u0439 \u0441\u0442\u0440\u043E\u043A\u0438"), /*#__PURE__*/React.createElement("textarea", {
+    value: form.optionsText,
+    onChange: e => set('optionsText', e.target.value),
+    rows: 4,
+    placeholder: "Первый вариант\nВторой вариант\nТретий вариант\nЧетвёртый вариант",
+    className: inp + " mt-1.5"
+  })), /*#__PURE__*/React.createElement("div", {
+    className: "grid sm:grid-cols-2 gap-4"
+  }, /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u041F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u044B\u0439 \u043E\u0442\u0432\u0435\u0442 * ", form.type === 'single_choice' && '(номер варианта)', form.type === 'multi_choice' && '(номера через запятую)', form.type === 'numeric' && '(число)'), /*#__PURE__*/React.createElement("input", {
+    value: form.answer,
+    onChange: e => set('answer', e.target.value),
+    required: true,
+    placeholder: form.type === 'multi_choice' ? '1,3' : form.type === 'single_choice' ? '2' : '42',
+    className: inp + " mt-1.5"
+  })), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u0414\u043E\u043F\u0443\u0441\u0442\u0438\u043C\u0430\u044F \u043F\u043E\u0433\u0440\u0435\u0448\u043D\u043E\u0441\u0442\u044C (\u0447\u0438\u0441\u043B\u043E\u0432\u044B\u0435)"), /*#__PURE__*/React.createElement("input", {
+    value: form.tolerance,
+    onChange: e => set('tolerance', e.target.value),
+    placeholder: "0.02",
+    className: inp + " mt-1.5"
+  }))), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u041F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430"), /*#__PURE__*/React.createElement("textarea", {
+    value: form.hint,
+    onChange: e => set('hint', e.target.value),
+    rows: 2,
+    placeholder: "\u041D\u0430 \u0447\u0442\u043E \u043E\u0431\u0440\u0430\u0442\u0438\u0442\u044C \u0432\u043D\u0438\u043C\u0430\u043D\u0438\u0435 \u0432 \u044D\u0442\u043E\u0439 \u0437\u0430\u0434\u0430\u0447\u0435\u2026",
+    className: inp + " mt-1.5"
+  })), /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: lbl
+  }, "\u041F\u043E\u0434\u0440\u043E\u0431\u043D\u043E\u0435 \u0440\u0435\u0448\u0435\u043D\u0438\u0435"), /*#__PURE__*/React.createElement("textarea", {
+    value: form.solution,
+    onChange: e => set('solution', e.target.value),
+    rows: 5,
+    placeholder: "\u041F\u043E\u0448\u0430\u0433\u043E\u0432\u043E\u0435 \u0440\u0435\u0448\u0435\u043D\u0438\u0435 \u0441 \u0444\u043E\u0440\u043C\u0443\u043B\u0430\u043C\u0438 \u0438 \u043E\u0442\u0432\u0435\u0442\u043E\u043C\u2026",
+    className: inp + " mt-1.5"
+  })), /*#__PURE__*/React.createElement("button", {
+    disabled: busy,
+    className: "w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-4 rounded-2xl shadow-soft hover:scale-[1.01] active:scale-95 transition disabled:opacity-50"
+  }, busy ? 'Сохраняем…' : '＋ Добавить задачу в тренажёр')), /*#__PURE__*/React.createElement("div", {
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7"
+  }, /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-bold text-lg"
+  }, "\u0414\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043D\u044B\u0435, \u0444\u043B\u0430\u0433\u043C\u0430\u043D\u0441\u043A\u0438\u0435 \u0438 \u043F\u0440\u0438\u043C\u0435\u0440\u044B \u0442\u0435\u0441\u0442\u043E\u0432\u044B\u0445 \u0437\u0430\u0434\u0430\u0447 (", mine.length, ")"), /*#__PURE__*/React.createElement("div", {
+    className: "space-y-3 mt-4"
+  }, mine.map(t => /*#__PURE__*/React.createElement("div", {
+    key: t.id,
+    className: "flex gap-3 items-start bg-slate-50 dark:bg-slate-800/60 rounded-2xl p-4"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex-1 min-w-0"
+  }, /*#__PURE__*/React.createElement("p", {
+    className: "font-bold text-sm line-clamp-2"
+  }, t.question), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs text-slate-400 font-bold mt-1"
+  }, "\u0415\u0413\u042D \u2116", t.exam_number, " \xB7 ", TYPE_LABEL[taskTypeOf(t)] || taskTypeOf(t), " \xB7 \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A: ", t.source)), /*#__PURE__*/React.createElement("button", {
+    onClick: () => del(t.id),
+    className: "shrink-0 bg-rose-100 dark:bg-rose-950 text-rose-600 dark:text-rose-400 font-extrabold text-xs px-3 py-2 rounded-xl active:scale-95 transition"
+  }, "\u0423\u0434\u0430\u043B\u0438\u0442\u044C"))), !mine.length && /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-400 font-semibold text-sm"
+  }, "\u041F\u043E\u043A\u0430 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435\u0442. \u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u043F\u0435\u0440\u0432\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443 \u0444\u043E\u0440\u043C\u043E\u0439 \u0432\u044B\u0448\u0435 \u2014 \u0438\u043B\u0438 \u0443\u0434\u0430\u043B\u044F\u0439\u0442\u0435 \u0444\u043B\u0430\u0433\u043C\u0430\u043D\u0441\u043A\u0438\u0435 \u043F\u0440\u0438\u043C\u0435\u0440\u044B, \u0435\u0441\u043B\u0438 \u043E\u043D\u0438 \u043D\u0435 \u043D\u0443\u0436\u043D\u044B."))));
+}
+ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.createElement(App, null));
