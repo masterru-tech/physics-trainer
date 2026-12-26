@@ -207,7 +207,58 @@ async function ptGhPutFile(path, obj, message) {
   }
   return await resp.json();
 }
+/* ---- расширенный банк задач по разделам (docs/data/tasks_*.json, +300 задач) ---- */
+const PT_BANK_FILES = ['tasks_mechanics.json', 'tasks_thermo.json', 'tasks_electro.json', 'tasks_optics.json', 'tasks_quantum.json', 'tasks_astro.json'];
+let ptBankFiles = {
+  tasks: [],
+  loaded: false,
+  promise: null
+};
+async function ptEnsureBankFiles(force) {
+  if (ptBankFiles.loaded && !force) return ptBankFiles.tasks;
+  if (ptBankFiles.promise && !force) return ptBankFiles.promise;
+  ptBankFiles.promise = (async () => {
+    const perFile = await Promise.all(PT_BANK_FILES.map(async file => {
+      const urls = ['data/' + file, '/physics-trainer/data/' + file, '/data/' + file];
+      for (const u of urls) {
+        try {
+          const r = await fetch(u);
+          if (r.ok) {
+            const j = await r.json();
+            const arr = Array.isArray(j) ? j : j && Array.isArray(j.tasks) ? j.tasks : null;
+            if (arr && arr.length) return arr;
+          }
+        } catch (e) {}
+      }
+      return [];
+    }));
+    const loaded = [];
+    perFile.forEach(arr => arr.forEach(t => loaded.push(t)));
+    if (loaded.length) {
+      ptBankFiles.tasks = loaded;
+      try {
+        LS.set('pt_bank_files_cache', {
+          tasks: loaded,
+          at: Date.now()
+        });
+      } catch (e) {}
+    } else {
+      const cache = LS.get('pt_bank_files_cache', null);
+      if (cache && Array.isArray(cache.tasks) && cache.tasks.length) ptBankFiles.tasks = cache.tasks;
+    }
+    ptBankFiles.loaded = true;
+    return ptBankFiles.tasks;
+  })();
+  try {
+    return await ptBankFiles.promise;
+  } finally {
+    ptBankFiles.promise = null;
+  }
+}
 async function ptEnsureRemoteBank(force) {
+  try {
+    await ptEnsureBankFiles(force);
+  } catch (e) {}
   if (ptRemoteBank.fetched && !force) return ptRemoteBank;
   if (ptRemoteBank.promise && !force) return ptRemoteBank.promise;
   ptRemoteBank.promise = (async () => {
@@ -298,6 +349,7 @@ function ptAllTasks() {
     byId.set(String(t.id), t);
   };
   ptBaseTasks().forEach(put);
+  (ptBankFiles.tasks || []).forEach(put);
   (ptRemoteBank.tasks || []).forEach(put);
   custom.forEach(put);
   return [...byId.values()].filter(t => !deleted.has(String(t.id)));
@@ -1999,7 +2051,7 @@ function Home({
     className: "font-display font-black text-3xl sm:text-5xl leading-tight mt-3"
   }, "\u0420\u0435\u0448\u0430\u0439. \u041F\u0440\u043E\u0432\u0435\u0440\u044F\u0439.", /*#__PURE__*/React.createElement("br", null), "\u0421\u0434\u0430\u0432\u0430\u0439 \u043D\u0430 \u043C\u0430\u043A\u0441\u0438\u043C\u0443\u043C."), /*#__PURE__*/React.createElement("p", {
     className: "mt-4 text-white/85 font-medium sm:text-lg"
-  }, "190+ \u0437\u0430\u0434\u0430\u0447 \u0441 \u043F\u043E\u0448\u0430\u0433\u043E\u0432\u044B\u043C\u0438 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \u0438 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430\u043C\u0438: \u043E\u0442 \u043A\u0438\u043D\u0435\u043C\u0430\u0442\u0438\u043A\u0438 \u0434\u043E \u0430\u0441\u0442\u0440\u043E\u0444\u0438\u0437\u0438\u043A\u0438. \u041C\u0433\u043D\u043E\u0432\u0435\u043D\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u0432 \u0442\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0435 \u2014 \u0447\u0435\u0441\u0442\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C \u044D\u043A\u0437\u0430\u043C\u0435\u043D\u0430 \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C."), /*#__PURE__*/React.createElement("div", {
+  }, "495 \u0437\u0430\u0434\u0430\u0447 \u0441 \u043F\u043E\u0448\u0430\u0433\u043E\u0432\u044B\u043C\u0438 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \u0438 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430\u043C\u0438: \u043E\u0442 \u043A\u0438\u043D\u0435\u043C\u0430\u0442\u0438\u043A\u0438 \u0434\u043E \u0430\u0441\u0442\u0440\u043E\u0444\u0438\u0437\u0438\u043A\u0438. \u041C\u0433\u043D\u043E\u0432\u0435\u043D\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u0432 \u0442\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0435 \u2014 \u0447\u0435\u0441\u0442\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C \u044D\u043A\u0437\u0430\u043C\u0435\u043D\u0430 \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C."), /*#__PURE__*/React.createElement("div", {
     className: "mt-6 flex flex-wrap gap-3"
   }, /*#__PURE__*/React.createElement("button", {
     onClick: () => quickStart('training'),
