@@ -3,3 +3,4 @@ __pycache__/
 physics.db
 .venv/
 node_modules/
+.arena/
