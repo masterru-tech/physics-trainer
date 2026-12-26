@@ -87,7 +87,31 @@ physics.db        — база SQLite (создаётся автоматичес
 
 ## Деплой
 
-Достаточно Python 3.10+: `pip install -r requirements.txt && python app.py`
-(порт — `PORT`, по умолчанию 5000; хост — `HOST`, по умолчанию `0.0.0.0`;
-секрет токенов — `SECRET_KEY`, лимит бесплатных задач — `FREE_DAILY_LIMIT`, по умолчанию 10).
-Для продакшена можно поставить за reverse-proxy (nginx/gunicorn): `gunicorn app:app`.
+Локально и на любом хостинге с Python 3.10+:
+
+```bash
+pip install -r requirements.txt
+python app.py          # dev-сервер Flask на 0.0.0.0:$PORT (по умолчанию 5000)
+# или прод-сервер:
+gunicorn app:app
+```
+
+Порт берётся из переменной окружения `PORT` (`int(os.environ.get("PORT", 5000))`),
+сервер слушает `0.0.0.0`. База `physics.db` создаётся и наполняется автоматически
+при первом старте, если файла нет (импорт приложения вызывает инициализацию и миграции).
+
+### Render.com
+
+В репозитории уже лежат конфиги для Render:
+
+- `Procfile` — `web: gunicorn app:app`
+- `render.yaml` — Blueprint web-сервиса: runtime `python`,
+  buildCommand `pip install -r requirements.txt`, startCommand `gunicorn app:app`,
+  health check `/api/health`.
+
+Достаточно подключить репозиторий в Render (New → Blueprint) — сервис поднимется сам.
+На бесплатном плане файловая система эфемерна: `physics.db` пересоздаётся при редеплое.
+
+Переменные окружения: `SECRET_KEY` (секрет токенов; в проде обязательно свой),
+`FREE_DAILY_LIMIT` (бесплатные задачи в день, по умолчанию 10),
+опционально `ADMIN_TOKEN` для API админки.

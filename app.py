@@ -778,9 +778,10 @@ def spa_fallback(path):
 
 if __name__ == "__main__":
     init_db()
-    port = int(os.environ.get("PORT", "5000"))
-    host = os.environ.get("HOST", "0.0.0.0")
-    print(f"Тренажёр ЕГЭ по физике: http://{host}:{port}  (DB: {DB_PATH})")
-    app.run(host=host, port=port, debug=False)
+    PORT = int(os.environ.get("PORT", 5000))
+    print(f"Тренажёр ЕГЭ по физике: http://0.0.0.0:{PORT}  (DB: {DB_PATH})")
+    app.run(host="0.0.0.0", port=PORT, debug=False)
 else:
+    # Инициализация БД при первом старте (в т.ч. под gunicorn на Render):
+    # если physics.db нет — создаём таблицы, применяем миграции и наполняем банк задач.
     init_db()
