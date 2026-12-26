@@ -208,7 +208,7 @@ async function ptGhPutFile(path, obj, message) {
   return await resp.json();
 }
 /* ---- расширенный банк задач по разделам (docs/data/tasks_*.json, +300 задач) ---- */
-const PT_BANK_FILES = ['tasks_mechanics.json', 'tasks_thermo.json', 'tasks_electro.json', 'tasks_optics.json', 'tasks_quantum.json', 'tasks_astro.json', 'tasks_batch_01.json', 'tasks_batch_02.json'];
+const PT_BANK_FILES = ['tasks_mechanics.json', 'tasks_thermo.json', 'tasks_electro.json', 'tasks_optics.json', 'tasks_quantum.json', 'tasks_astro.json', 'tasks_batch_01.json', 'tasks_batch_02.json', 'tasks_batch_03.json'];
 let ptBankFiles = {
   tasks: [],
   loaded: false,
