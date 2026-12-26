@@ -55,10 +55,203 @@ function ptBaseTasks() {
 function ptBaseSections() {
   return typeof window !== 'undefined' && window.PHYSICS_SECTIONS ? window.PHYSICS_SECTIONS : [];
 }
+/* ---- общий банк задач (GitHub Contents API, docs/data/custom_tasks.json) ---- */
+let ptRemoteBank = {
+  tasks: [],
+  hidden_ids: [],
+  fetched: false,
+  promise: null
+};
+function ptSyncConfig() {
+  try {
+    return window.LEADERBOARD_SYNC_CONFIG || {};
+  } catch (e) {
+    return {};
+  }
+}
+function ptGithubCfg() {
+  const g = ptSyncConfig().github || {};
+  return {
+    owner: g.owner || 'masterru-tech',
+    repo: g.repo || 'physics-trainer',
+    branch: g.branch || 'main',
+    leaderboardPath: g.leaderboardPath || 'docs/data/leaderboard.json',
+    customTasksPath: g.customTasksPath || 'docs/data/custom_tasks.json'
+  };
+}
+function ptGithubToken() {
+  try {
+    const raw = localStorage.getItem('pt_admin_token');
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed) return String(parsed);
+      } catch (e) {}
+      return raw;
+    }
+  } catch (e) {}
+  return LS.get('pt_admin_token', '') || '';
+}
+function ptB64Encode(str) {
+  return btoa(unescape(encodeURIComponent(str)));
+}
+function ptB64Decode(b64) {
+  const bin = atob(String(b64).replace(/\n/g, ''));
+  const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+async function ptGhGetFile(path) {
+  const cfg = ptGithubCfg();
+  const token = ptGithubToken();
+  const headers = {
+    'Accept': 'application/vnd.github+json'
+  };
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  const resp = await fetch('https://api.github.com/repos/' + cfg.owner + '/' + cfg.repo + '/contents/' + path + '?ref=' + encodeURIComponent(cfg.branch), {
+    headers: headers
+  });
+  if (resp.status === 404) return null;
+  if (!resp.ok) throw new Error('GitHub API ' + resp.status);
+  const meta = await resp.json();
+  let data = null;
+  if (meta.content) {
+    try {
+      data = JSON.parse(ptB64Decode(meta.content));
+    } catch (e) {}
+  }
+  return {
+    sha: meta.sha,
+    data: data
+  };
+}
+async function ptGhPutFile(path, obj, message) {
+  const cfg = ptGithubCfg();
+  const token = ptGithubToken();
+  if (!token) throw new Error('Нужен GitHub PAT администратора');
+  let sha = null;
+  try {
+    const cur = await ptGhGetFile(path);
+    if (cur) sha = cur.sha;
+  } catch (e) {}
+  const payload = {
+    message: message,
+    content: ptB64Encode(JSON.stringify(obj, null, 2)),
+    branch: cfg.branch
+  };
+  if (sha) payload.sha = sha;
+  const resp = await fetch('https://api.github.com/repos/' + cfg.owner + '/' + cfg.repo + '/contents/' + path, {
+    method: 'PUT',
+    headers: {
+      'Accept': 'application/vnd.github+json',
+      'Authorization': 'Bearer ' + token,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+  if (!resp.ok) {
+    let msg = 'GitHub API ' + resp.status;
+    try {
+      const j = await resp.json();
+      if (j && j.message) msg = j.message;
+    } catch (e) {}
+    throw new Error(msg);
+  }
+  return await resp.json();
+}
+async function ptEnsureRemoteBank(force) {
+  if (ptRemoteBank.fetched && !force) return ptRemoteBank;
+  if (ptRemoteBank.promise && !force) return ptRemoteBank.promise;
+  ptRemoteBank.promise = (async () => {
+    const urls = ['data/custom_tasks.json', '/physics-trainer/data/custom_tasks.json', '/data/custom_tasks.json'];
+    let loaded = null;
+    for (const u of urls) {
+      try {
+        const r = await fetch(u);
+        if (r.ok) {
+          const j = await r.json();
+          if (j && (Array.isArray(j.tasks) || Array.isArray(j.hidden_ids))) {
+            loaded = j;
+            break;
+          }
+        }
+      } catch (e) {}
+    }
+    if (loaded) {
+      ptRemoteBank.tasks = Array.isArray(loaded.tasks) ? loaded.tasks : [];
+      ptRemoteBank.hidden_ids = Array.isArray(loaded.hidden_ids) ? loaded.hidden_ids : [];
+      LS.set('pt_remote_bank_cache', {
+        tasks: ptRemoteBank.tasks,
+        hidden_ids: ptRemoteBank.hidden_ids,
+        at: Date.now()
+      });
+    } else {
+      const cache = LS.get('pt_remote_bank_cache', null);
+      if (cache) {
+        ptRemoteBank.tasks = cache.tasks || [];
+        ptRemoteBank.hidden_ids = cache.hidden_ids || [];
+      }
+    }
+    ptRemoteBank.fetched = true;
+    return ptRemoteBank;
+  })();
+  try {
+    return await ptRemoteBank.promise;
+  } finally {
+    ptRemoteBank.promise = null;
+  }
+}
+async function ptSyncCustomBankToGithub(message) {
+  if (!ptGithubToken()) return {
+    ok: false,
+    reason: 'no_token'
+  };
+  const cfg = ptGithubCfg();
+  const cur = await ptGhGetFile(cfg.customTasksPath);
+  const remoteTasks = cur && cur.data && Array.isArray(cur.data.tasks) ? cur.data.tasks : [];
+  const remoteHidden = cur && cur.data && Array.isArray(cur.data.hidden_ids) ? cur.data.hidden_ids : [];
+  const byId = new Map();
+  const put = t => {
+    if (t && t.id !== undefined && t.id !== null) byId.set(String(t.id), t);
+  };
+  remoteTasks.forEach(put);
+  (ptRemoteBank.tasks || []).forEach(put);
+  LS.get('pt_custom_tasks', []).forEach(put);
+  const deletedLocal = LS.get('pt_deleted_tasks', []).map(String);
+  const hiddenSet = new Set([].concat(remoteHidden.map(String), deletedLocal));
+  const mergedTasks = [...byId.values()].filter(t => !hiddenSet.has(String(t.id)));
+  const mergedHidden = [...hiddenSet].map(id => {
+    const n = Number(id);
+    return String(n) === id && isFinite(n) ? n : id;
+  });
+  const obj = {
+    updated_at: new Date().toISOString(),
+    tasks: mergedTasks,
+    hidden_ids: mergedHidden
+  };
+  await ptGhPutFile(cfg.customTasksPath, obj, message || 'Update shared task bank via Physics Trainer');
+  ptRemoteBank.tasks = mergedTasks;
+  ptRemoteBank.hidden_ids = mergedHidden;
+  ptRemoteBank.fetched = true;
+  LS.set('pt_remote_bank_cache', {
+    tasks: mergedTasks,
+    hidden_ids: mergedHidden,
+    at: Date.now()
+  });
+  return {
+    ok: true
+  };
+}
 function ptAllTasks() {
   const custom = LS.get('pt_custom_tasks', []);
-  const deleted = new Set(LS.get('pt_deleted_tasks', []).map(String));
-  return ptBaseTasks().concat(custom).filter(t => !deleted.has(String(t.id)));
+  const deleted = new Set([].concat(LS.get('pt_deleted_tasks', []).map(String), (ptRemoteBank.hidden_ids || []).map(String)));
+  const byId = new Map();
+  const put = t => {
+    byId.set(String(t.id), t);
+  };
+  ptBaseTasks().forEach(put);
+  (ptRemoteBank.tasks || []).forEach(put);
+  custom.forEach(put);
+  return [...byId.values()].filter(t => !deleted.has(String(t.id)));
 }
 function ptSectionsWithCounts() {
   const tasks = ptAllTasks();
@@ -257,6 +450,342 @@ function ptRecordAttempt(name, task, userAnswer, mode, usedHint) {
   ptSyncFreeCounter(name);
   return rec;
 }
+/* ---- лидерборд: локальный расчёт + синхронизация (GitHub / Supabase / внешнее JSON-хранилище) ---- */
+const PT_XP_RULES = {
+  correct_training: 10,
+  correct_exam: 20,
+  streak_from: 3,
+  streak_bonus: 5
+};
+const PT_DEMO_LEADERBOARD = [{
+  name: 'Анна Ковалёва',
+  role: 'student',
+  solved: 142,
+  correct: 168,
+  total: 195,
+  xp: 2140,
+  is_premium: true,
+  demo: true
+}, {
+  name: 'Дмитрий Орлов',
+  role: 'student',
+  solved: 131,
+  correct: 152,
+  total: 181,
+  xp: 1895,
+  is_premium: false,
+  demo: true
+}, {
+  name: 'Мария Соколова',
+  role: 'student',
+  solved: 118,
+  correct: 139,
+  total: 160,
+  xp: 1710,
+  is_premium: true,
+  demo: true
+}, {
+  name: 'Игорь Лебедев',
+  role: 'student',
+  solved: 104,
+  correct: 121,
+  total: 150,
+  xp: 1465,
+  is_premium: false,
+  demo: true
+}, {
+  name: 'Софья Миронова',
+  role: 'student',
+  solved: 97,
+  correct: 110,
+  total: 138,
+  xp: 1320,
+  is_premium: true,
+  demo: true
+}];
+function ptNormalizeLbEntry(row, source) {
+  const correct = +row.correct || 0;
+  const total = +row.total || 0;
+  let accuracy = row.accuracy !== undefined && row.accuracy !== null ? +row.accuracy : total ? Math.round(1000 * correct / total) / 10 : 0;
+  return {
+    name: String(row.name || 'Пользователь'),
+    role: row.role || 'student',
+    solved: +row.solved || 0,
+    correct: correct,
+    total: total,
+    accuracy: accuracy,
+    xp: +row.xp || 0,
+    is_premium: !!(row.is_premium || row.isPremium),
+    source: source || 'remote',
+    demo: !!row.demo
+  };
+}
+function ptComputeLocalLeaderboard() {
+  const users = ptUsers();
+  const attemptsMap = ptAttemptsMap();
+  const groups = new Map(); // key -> {name,_key,attempts}
+  const ensure = (key, display) => {
+    if (!groups.has(key)) groups.set(key, {
+      _key: key,
+      name: display,
+      attempts: []
+    });
+    return groups.get(key);
+  };
+  users.forEach(u => ensure(u.name, u.name));
+  Object.keys(attemptsMap).forEach(name => {
+    const key = name.startsWith('anon-') ? '__guest' : name;
+    const g = ensure(key, key === '__guest' ? 'Гость' : name);
+    (attemptsMap[name] || []).forEach(a => g.attempts.push(a));
+  });
+  const out = [];
+  groups.forEach(g => {
+    const attempts = g.attempts.slice().sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+    let xp = 0,
+      streak = 0;
+    attempts.forEach(a => {
+      if (a.is_correct) {
+        xp += a.mode === 'exam' ? PT_XP_RULES.correct_exam : PT_XP_RULES.correct_training;
+        streak++;
+        if (streak >= PT_XP_RULES.streak_from) xp += PT_XP_RULES.streak_bonus;
+      } else streak = 0;
+    });
+    const correct = attempts.filter(a => a.is_correct).length;
+    const solved = new Set(attempts.filter(a => a.is_correct).map(a => a.task_id)).size;
+    const row = g._key === '__guest' ? null : ptFindUserByName(g._key);
+    out.push({
+      name: g.name,
+      _key: g._key,
+      role: row ? row.role || 'student' : 'student',
+      solved: solved,
+      correct: correct,
+      total: attempts.length,
+      accuracy: attempts.length ? Math.round(1000 * correct / attempts.length) / 10 : 0,
+      xp: xp,
+      is_premium: row ? !!row.is_premium : false,
+      source: 'local',
+      demo: false
+    });
+  });
+  return out;
+}
+let ptLbRemoteCache = {
+  at: 0,
+  result: null
+};
+async function ptFetchRemoteLeaderboardFresh() {
+  const cfg = ptSyncConfig();
+  const mode = cfg.mode || 'local';
+  if (mode === 'local') return {
+    ok: false,
+    attempted: false,
+    mode: mode,
+    entries: [],
+    message: 'Локальный режим: синхронизация не настроена (см. docs/config.js)'
+  };
+  if (mode === 'github') {
+    const gh = ptGithubCfg();
+    const cur = await ptGhGetFile(gh.leaderboardPath);
+    const rows = cur && cur.data && Array.isArray(cur.data.entries) ? cur.data.entries : [];
+    return {
+      ok: true,
+      attempted: true,
+      mode: mode,
+      entries: rows.map(r => ptNormalizeLbEntry(r, 'remote')),
+      updated_at: cur && cur.data && cur.data.updated_at || null,
+      message: 'Общий лидерборд загружен с GitHub'
+    };
+  }
+  if (mode === 'supabase') {
+    const sb = cfg.supabase || {};
+    if (!sb.url || !sb.anonKey) return {
+      ok: false,
+      attempted: true,
+      mode: mode,
+      entries: [],
+      message: 'Supabase не настроен: задайте url и anonKey в docs/config.js'
+    };
+    const table = sb.table || 'leaderboard';
+    const resp = await fetch(sb.url.replace(/\/+$/, '') + '/rest/v1/' + table + '?select=*&order=xp.desc&limit=100', {
+      headers: {
+        'apikey': sb.anonKey,
+        'Authorization': 'Bearer ' + sb.anonKey
+      }
+    });
+    if (!resp.ok) throw new Error('Supabase HTTP ' + resp.status);
+    const rows = await resp.json();
+    return {
+      ok: true,
+      attempted: true,
+      mode: mode,
+      entries: (Array.isArray(rows) ? rows : []).map(r => ptNormalizeLbEntry(r, 'remote')),
+      message: 'Общий лидерборд загружен из Supabase'
+    };
+  }
+  if (mode === 'external') {
+    const ext = cfg.external || {};
+    if (!ext.endpoint) return {
+      ok: false,
+      attempted: true,
+      mode: mode,
+      entries: [],
+      message: 'Внешнее хранилище не настроено: задайте external.endpoint в docs/config.js'
+    };
+    const headers = {};
+    if (ext.apiKey) headers['X-Master-Key'] = ext.apiKey;
+    const resp = await fetch(ext.endpoint, {
+      headers: headers
+    });
+    if (!resp.ok) throw new Error('Внешнее хранилище HTTP ' + resp.status);
+    const j = await resp.json();
+    const rows = Array.isArray(j) ? j : Array.isArray(j.entries) ? j.entries : j.record && Array.isArray(j.record.entries) ? j.record.entries : [];
+    return {
+      ok: true,
+      attempted: true,
+      mode: mode,
+      entries: rows.map(r => ptNormalizeLbEntry(r, 'remote')),
+      message: 'Общий лидерборд загружен из внешнего хранилища'
+    };
+  }
+  return {
+    ok: false,
+    attempted: false,
+    mode: mode,
+    entries: [],
+    message: 'Неизвестный режим синхронизации: ' + mode
+  };
+}
+async function ptFetchRemoteLeaderboard(force) {
+  if (!force && ptLbRemoteCache.result && Date.now() - ptLbRemoteCache.at < 60000) return ptLbRemoteCache.result;
+  let res;
+  try {
+    res = await ptFetchRemoteLeaderboardFresh();
+  } catch (e) {
+    res = {
+      ok: false,
+      attempted: true,
+      mode: ptSyncConfig().mode || 'local',
+      entries: [],
+      message: 'Не удалось связаться с общим лидербордом: ' + e.message
+    };
+  }
+  ptLbRemoteCache = {
+    at: Date.now(),
+    result: res
+  };
+  return res;
+}
+function ptLbCanPush(mode) {
+  const cfg = ptSyncConfig();
+  if (mode === 'github') return !!ptGithubToken();
+  if (mode === 'supabase') return !!(cfg.supabase && cfg.supabase.url && cfg.supabase.anonKey);
+  if (mode === 'external') return !!(cfg.external && cfg.external.endpoint);
+  return false;
+}
+async function ptPushLeaderboardEntries(entries) {
+  const cfg = ptSyncConfig();
+  const mode = cfg.mode || 'local';
+  const rows = entries.filter(e => !e.demo).map(e => ({
+    name: e.name,
+    role: e.role || 'student',
+    solved: e.solved || 0,
+    correct: e.correct || 0,
+    total: e.total || 0,
+    accuracy: e.accuracy || 0,
+    xp: e.xp || 0,
+    is_premium: !!e.is_premium
+  }));
+  if (mode === 'github') {
+    if (!ptGithubToken()) throw new Error('Нужен GitHub PAT администратора (поле в админке), чтобы отправить лидерборд');
+    const gh = ptGithubCfg();
+    await ptGhPutFile(gh.leaderboardPath, {
+      updated_at: new Date().toISOString(),
+      entries: rows
+    }, 'Update leaderboard via Physics Trainer');
+    return {
+      ok: true,
+      message: 'Лидерборд отправлен в общий банк (GitHub)'
+    };
+  }
+  if (mode === 'supabase') {
+    const sb = cfg.supabase || {};
+    if (!sb.url || !sb.anonKey) throw new Error('Supabase не настроен в docs/config.js');
+    const table = sb.table || 'leaderboard';
+    const resp = await fetch(sb.url.replace(/\/+$/, '') + '/rest/v1/' + table, {
+      method: 'POST',
+      headers: {
+        'apikey': sb.anonKey,
+        'Authorization': 'Bearer ' + sb.anonKey,
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates,return=minimal'
+      },
+      body: JSON.stringify(rows)
+    });
+    if (!resp.ok) throw new Error('Supabase HTTP ' + resp.status);
+    return {
+      ok: true,
+      message: 'Лидерборд отправлен в Supabase'
+    };
+  }
+  if (mode === 'external') {
+    const ext = cfg.external || {};
+    if (!ext.endpoint) throw new Error('Внешнее хранилище не настроено в docs/config.js');
+    const headers = {
+      'Content-Type': 'application/json'
+    };
+    if (ext.apiKey) headers['X-Master-Key'] = ext.apiKey;
+    const resp = await fetch(ext.endpoint, {
+      method: ext.method || 'PUT',
+      headers: headers,
+      body: JSON.stringify({
+        updated_at: new Date().toISOString(),
+        entries: rows
+      })
+    });
+    if (!resp.ok) throw new Error('Внешнее хранилище HTTP ' + resp.status);
+    return {
+      ok: true,
+      message: 'Лидерборд отправлен во внешнее хранилище'
+    };
+  }
+  throw new Error('Синхронизация выключена: режим local (см. docs/config.js)');
+}
+async function ptGetLeaderboard(force) {
+  const local = ptComputeLocalLeaderboard();
+  const remoteRes = await ptFetchRemoteLeaderboard(force);
+  const mode = remoteRes.mode || ptSyncConfig().mode || 'local';
+  const remote = remoteRes.ok ? remoteRes.entries || [] : [];
+  const byName = new Map();
+  const keyOf = e => String(e.name || '').trim().toLowerCase();
+  remote.forEach(e => byName.set(keyOf(e), {
+    ...e
+  }));
+  local.forEach(e => {
+    const k = keyOf(e);
+    if (!byName.has(k)) byName.set(k, {
+      ...e
+    });
+  });
+  if (!remoteRes.ok) {
+    PT_DEMO_LEADERBOARD.forEach(d => {
+      const k = keyOf(d);
+      if (!byName.has(k)) byName.set(k, {
+        ...ptNormalizeLbEntry(d, 'demo'),
+        demo: true
+      });
+    });
+  }
+  const entries = [...byName.values()].sort((a, b) => b.xp - a.xp || b.accuracy - a.accuracy || b.correct - a.correct || String(a.name).localeCompare(String(b.name)));
+  return {
+    mode: mode,
+    status: remoteRes.ok ? 'online' : remoteRes.attempted ? 'error' : 'local',
+    message: remoteRes.message || '',
+    synced_at: remoteRes.updated_at || null,
+    can_push: ptLbCanPush(mode),
+    entries: entries,
+    xp_rules: PT_XP_RULES
+  };
+}
 const api = async (path, opts = {}) => {
   const method = (opts.method || 'GET').toUpperCase();
   let body = {};
@@ -289,7 +818,10 @@ const api = async (path, opts = {}) => {
   };
 
   /* sections */
-  if (pathname === '/api/sections' && method === 'GET') return ptSectionsWithCounts();
+  if (pathname === '/api/sections' && method === 'GET') {
+    await ptEnsureRemoteBank();
+    return ptSectionsWithCounts();
+  }
   if (pathname === '/api/health' && method === 'GET') {
     const by = {};
     ptAllTasks().forEach(t => {
@@ -305,9 +837,90 @@ const api = async (path, opts = {}) => {
       static: true
     };
   }
+  /* экспорт / импорт пользовательских задач (резервный способ общего банка) */
+  if (pathname === '/api/tasks/export-package' && method === 'GET') {
+    await ptEnsureRemoteBank();
+    const all = ptAllTasks();
+    const customTasks = all.filter(t => t.source === 'admin' || String(t.id).startsWith('custom-'));
+    return {
+      exported_at: new Date().toISOString(),
+      tasks: customTasks,
+      hidden_ids: LS.get('pt_deleted_tasks', [])
+    };
+  }
+  if (pathname === '/api/tasks/import' && method === 'POST') {
+    await ptEnsureRemoteBank();
+    const incoming = Array.isArray(body.tasks) ? body.tasks : Array.isArray(body) ? body : [];
+    const custom = LS.get('pt_custom_tasks', []);
+    let imported = 0,
+      skipped = 0;
+    incoming.forEach((raw, idx) => {
+      const correct = raw.correct_options !== undefined && raw.correct_options !== null && raw.correct_options !== '' ? raw.correct_options : raw.answer;
+      if (!raw || !raw.question || correct === undefined || correct === null || correct === '') {
+        skipped++;
+        return;
+      }
+      const tt = taskTypeOf({
+        task_type: raw.task_type || raw.type
+      });
+      let id = raw.id !== undefined && raw.id !== null && raw.id !== '' ? raw.id : 'custom-import-' + Date.now() + '-' + idx;
+      if (ptBaseTasks().some(b => String(b.id) === String(id)) || custom.some(c => String(c.id) === String(id))) {
+        id = 'custom-import-' + Date.now() + '-' + idx;
+      }
+      const corrStr = Array.isArray(correct) ? correct.join(',') : String(correct);
+      const task = {
+        id: id,
+        section_id: +raw.section_id || 1,
+        section_name: raw.section_name || '',
+        exam_number: +raw.exam_number || 1,
+        topic: raw.topic || 'Импортировано',
+        task_type: tt,
+        type: tt,
+        question: String(raw.question),
+        options: Array.isArray(raw.options) ? raw.options : null,
+        correct_options: corrStr,
+        answer: corrStr,
+        unit: raw.unit || '',
+        tolerance: parseFloat(String(raw.tolerance || 0.02).replace(',', '.')) || 0.02,
+        solution: raw.solution || '',
+        hint: raw.hint || '',
+        difficulty: +raw.difficulty || 1,
+        source: 'admin'
+      };
+      custom.push(task);
+      imported++;
+    });
+    LS.set('pt_custom_tasks', custom);
+    if (Array.isArray(body.hidden_ids) && body.hidden_ids.length) {
+      const deleted = LS.get('pt_deleted_tasks', []);
+      body.hidden_ids.forEach(id => {
+        if (!deleted.map(String).includes(String(id))) deleted.push(isNaN(+id) ? id : +id);
+      });
+      LS.set('pt_deleted_tasks', deleted);
+    }
+    let synced = 'local',
+      syncMsg = 'Импортировано локально';
+    try {
+      const r = await ptSyncCustomBankToGithub('Import tasks via Physics Trainer admin');
+      if (r.ok) {
+        synced = 'github';
+        syncMsg = 'Импорт отправлен в общий банк (GitHub Pages обновится через 1–2 мин)';
+      }
+    } catch (e) {
+      syncMsg = 'Импортировано локально (GitHub: ' + e.message + ')';
+    }
+    return {
+      ok: true,
+      imported: imported,
+      skipped: skipped,
+      synced: synced,
+      syncMessage: syncMsg
+    };
+  }
   /* tasks list / single */
   const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
   if (pathname === '/api/tasks' && method === 'GET') {
+    await ptEnsureRemoteBank();
     let list = ptAllTasks().slice();
     const sid = q.get('section_id'),
       num = q.get('exam_number'),
@@ -343,6 +956,7 @@ const api = async (path, opts = {}) => {
     });
   }
   if (taskMatch && method === 'GET') {
+    await ptEnsureRemoteBank();
     const t = ptAllTasks().find(x => String(x.id) === String(taskMatch[1]));
     if (!t) fail(404, {
       error: 'task not found'
@@ -391,35 +1005,59 @@ const api = async (path, opts = {}) => {
     const custom = LS.get('pt_custom_tasks', []);
     custom.push(task);
     LS.set('pt_custom_tasks', custom);
+    let synced = 'local',
+      syncMsg = 'Сохранено локально';
+    try {
+      const r = await ptSyncCustomBankToGithub('Add task via Physics Trainer admin');
+      if (r.ok) {
+        synced = 'github';
+        syncMsg = 'Отправлено в общий банк (GitHub Pages обновится через 1–2 мин)';
+      }
+    } catch (e) {
+      syncMsg = 'Сохранено локально (GitHub: ' + e.message + ')';
+    }
     return {
       ok: true,
       id: task.id,
       task_type: canon,
-      correct_options: corrStr
+      correct_options: corrStr,
+      synced: synced,
+      syncMessage: syncMsg
     };
   }
   if (taskMatch && method === 'DELETE') {
+    await ptEnsureRemoteBank();
     const id = taskMatch[1];
     const custom = LS.get('pt_custom_tasks', []);
     const kept = custom.filter(t => String(t.id) !== String(id));
-    if (kept.length !== custom.length) {
-      LS.set('pt_custom_tasks', kept);
-      return {
-        ok: true
-      };
-    }
+    LS.set('pt_custom_tasks', kept);
+    ptRemoteBank.tasks = (ptRemoteBank.tasks || []).filter(t => String(t.id) !== String(id));
     const deleted = LS.get('pt_deleted_tasks', []);
     if (!deleted.map(String).includes(String(id))) {
       deleted.push(isNaN(+id) ? id : +id);
       LS.set('pt_deleted_tasks', deleted);
     }
+    let synced = 'local',
+      syncMsg = 'Удалено локально';
+    try {
+      const r = await ptSyncCustomBankToGithub('Delete task via Physics Trainer admin');
+      if (r.ok) {
+        synced = 'github';
+        syncMsg = 'Удаление отправлено в общий банк (GitHub Pages обновится через 1–2 мин)';
+      }
+    } catch (e) {
+      syncMsg = 'Удалено локально (GitHub: ' + e.message + ')';
+    }
     return {
-      ok: true
+      ok: true,
+      synced: synced,
+      syncMessage: syncMsg
     };
   }
   /* check / bulk-check */
   if (pathname === '/api/check' && method === 'POST') {
     const name = ptResolveUserName(body.user);
+    await ptEnsureRemoteBank();
     const task = ptAllTasks().find(t => String(t.id) === String(body.task_id));
     if (!task) fail(404, {
       error: 'task not found'
@@ -443,6 +1081,7 @@ const api = async (path, opts = {}) => {
   }
   if (pathname === '/api/bulk-check' && method === 'POST') {
     const name = ptResolveUserName(body.user);
+    await ptEnsureRemoteBank();
     const items = Array.isArray(body.items) ? body.items : [];
     if (!ptCheckLimit(name, items.map(i => i.task_id))) limitBlocked(name);
     const results = [];
@@ -639,6 +1278,37 @@ const api = async (path, opts = {}) => {
       user: ptPublicUser(users[i])
     };
   }
+  /* leaderboard */
+  if (pathname === '/api/leaderboard' && method === 'GET') {
+    return await ptGetLeaderboard(q.get('force') === '1');
+  }
+  if (pathname === '/api/leaderboard/push' && method === 'POST') {
+    const lb = await ptGetLeaderboard(true);
+    const remoteRes = await ptFetchRemoteLeaderboard(true);
+    const remoteEntries = remoteRes.ok ? remoteRes.entries || [] : [];
+    const byName = new Map();
+    remoteEntries.forEach(e => byName.set(String(e.name).trim().toLowerCase(), e));
+    ptComputeLocalLeaderboard().forEach(e => {
+      const k = String(e.name).trim().toLowerCase();
+      if (!byName.has(k)) byName.set(k, e);
+    });
+    try {
+      const r = await ptPushLeaderboardEntries([...byName.values()]);
+      ptLbRemoteCache = {
+        at: 0,
+        result: null
+      };
+      return {
+        ok: true,
+        message: r.message
+      };
+    } catch (e) {
+      fail(502, {
+        error: e.message,
+        message: e.message
+      });
+    }
+  }
   fail(404, {
     error: 'not found: ' + method + ' ' + pathname
   });
@@ -816,10 +1486,16 @@ function App() {
     setAuthOpen(false);
     showToast(`С возвращением, ${usr.name}!${usr.role === 'admin' ? ' (вы администратор)' : ''}`);
   };
+  const [logoutOpen, setLogoutOpen] = useState(false);
   const logout = () => {
     setToken('');
     setMe(null);
     showToast('Вы вышли из аккаунта');
+  };
+  const confirmLogout = () => {
+    logout();
+    setLogoutOpen(false);
+    go('home');
   };
   const totalTasks = sections.reduce((a, s) => a + (s.task_count || 0), 0);
   return /*#__PURE__*/React.createElement("div", {
@@ -841,7 +1517,7 @@ function App() {
     className: "text-indigo-600 dark:text-indigo-400"
   }, "\u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D"))), /*#__PURE__*/React.createElement("nav", {
     className: "ml-auto flex items-center gap-1 sm:gap-2 text-xs sm:text-sm font-bold"
-  }, [['home', 'Задания'], ['stats', 'Статистика'], ['pricing', '👑 Тарифы'], ['admin', 'Админка']].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
+  }, [['home', 'Задания'], ['stats', 'Статистика'], ['leaders', '🏆 Лидеры'], ['pricing', '👑 Тарифы'], ['admin', 'Админка']].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
     key: v,
     onClick: () => go(v),
     className: `px-2.5 sm:px-3 py-2 rounded-xl transition ${view === v || v === 'home' && view === 'runner' ? 'bg-indigo-600 text-white shadow-soft' : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'}`
@@ -851,7 +1527,7 @@ function App() {
     className: `hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-extrabold ${me.is_premium ? 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300' : 'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300'}`,
     title: me.role === 'admin' ? 'Администратор' : me.is_premium ? 'Premium подписка' : 'Бесплатный аккаунт'
   }, me.is_premium ? '👑 ' : '', me.name, me.role === 'admin' ? ' · admin' : ''), /*#__PURE__*/React.createElement("button", {
-    onClick: logout,
+    onClick: () => setLogoutOpen(true),
     title: "\u0412\u044B\u0439\u0442\u0438",
     className: "px-2.5 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
   }, "\u0412\u044B\u0439\u0442\u0438")) : /*#__PURE__*/React.createElement("button", {
@@ -875,6 +1551,7 @@ function App() {
     },
     onOpenAuth: () => setAuthOpen(true),
     onPricing: () => go('pricing'),
+    onOpenLeaders: () => go('leaders'),
     startRunner: cfg => {
       setRunnerCfg(cfg);
       setRunnerNonce(Date.now());
@@ -903,7 +1580,8 @@ function App() {
     reload: loadStats,
     showToast: showToast,
     goHome: () => go('home'),
-    onPricing: () => go('pricing')
+    onPricing: () => go('pricing'),
+    onOpenLeaders: () => go('leaders')
   }), view === 'pricing' && /*#__PURE__*/React.createElement(PricingView, {
     me: me,
     token: token,
@@ -914,6 +1592,11 @@ function App() {
       loadStats();
     },
     goHome: () => go('home')
+  }), view === 'leaders' && /*#__PURE__*/React.createElement(LeadersView, {
+    token: token,
+    me: me,
+    showToast: showToast,
+    goHome: () => go('home')
   }), view === 'admin' && /*#__PURE__*/React.createElement(AdminView, {
     sections: sections,
     showToast: showToast,
@@ -922,7 +1605,11 @@ function App() {
     onOpenAuth: () => setAuthOpen(true)
   })), /*#__PURE__*/React.createElement("footer", {
     className: "border-t border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-500 dark:text-slate-400 px-4"
-  }, "\u0422\u0440\u0435\u043D\u0430\u0436\u0451\u0440 \u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D \xB7 ", totalTasks || '180+', " \u0437\u0430\u0434\u0430\u0447 \u0441 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \xB7 \u043D\u043E\u043C\u0435\u0440\u0430 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 1\u201330 \xB7 \u0440\u0435\u0436\u0438\u043C\u044B \xAB\u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430\xBB \u0438 \xAB\u042D\u043A\u0437\u0430\u043C\u0435\u043D\xBB", me?.is_premium ? ' · у вас Premium 👑' : ' · бесплатно 10 задач в день', " \xB7 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438"), authOpen && /*#__PURE__*/React.createElement(AuthModal, {
+  }, "\u0422\u0440\u0435\u043D\u0430\u0436\u0451\u0440 \u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D \xB7 ", totalTasks || '180+', " \u0437\u0430\u0434\u0430\u0447 \u0441 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \xB7 \u043D\u043E\u043C\u0435\u0440\u0430 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 1\u201330 \xB7 \u0440\u0435\u0436\u0438\u043C\u044B \xAB\u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430\xBB \u0438 \xAB\u042D\u043A\u0437\u0430\u043C\u0435\u043D\xBB", me?.is_premium ? ' · у вас Premium 👑' : ' · бесплатно 10 задач в день', " \xB7 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438"), logoutOpen && /*#__PURE__*/React.createElement(LogoutConfirm, {
+    name: me ? me.name : '',
+    onClose: () => setLogoutOpen(false),
+    onConfirm: confirmLogout
+  }), authOpen && /*#__PURE__*/React.createElement(AuthModal, {
     onClose: () => setAuthOpen(false),
     onSuccess: onAuthSuccess,
     showToast: showToast
@@ -1000,6 +1687,7 @@ function Home({
   setUser,
   onOpenAuth,
   onPricing,
+  onOpenLeaders,
   startRunner
 }) {
   const [sectionId, setSectionId] = useState(null);
@@ -1144,7 +1832,9 @@ function Home({
     className: "text-sm text-slate-500 dark:text-slate-400 font-medium mt-1"
   }, "\u0411\u0435\u0437 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043E\u043A \u0438 \u043C\u0433\u043D\u043E\u0432\u0435\u043D\u043D\u043E\u0439 \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438, \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C. \u0420\u0430\u0437\u0431\u043E\u0440 \u0432\u0441\u0435\u0445 \u0437\u0430\u0434\u0430\u0447 \u2014 \u0432 \u043A\u043E\u043D\u0446\u0435. \u041A\u0430\u043A \u043D\u0430 \u043D\u0430\u0441\u0442\u043E\u044F\u0449\u0435\u043C \u0415\u0413\u042D."), mode === 'exam' && /*#__PURE__*/React.createElement("span", {
     className: "inline-block mt-3 text-xs font-extrabold bg-indigo-600 text-white px-2.5 py-1 rounded-full"
-  }, "\u0412\u042B\u0411\u0420\u0410\u041D")))), /*#__PURE__*/React.createElement("section", null, /*#__PURE__*/React.createElement("div", {
+  }, "\u0412\u042B\u0411\u0420\u0410\u041D")))), /*#__PURE__*/React.createElement(LeaderboardTeaser, {
+    onOpenLeaders: onOpenLeaders
+  }), /*#__PURE__*/React.createElement("section", null, /*#__PURE__*/React.createElement("div", {
     className: "flex items-end justify-between flex-wrap gap-3"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h2", {
     className: "font-display font-bold text-xl sm:text-2xl"
@@ -1725,7 +2415,8 @@ function StatsView({
   reload,
   showToast,
   goHome,
-  onPricing
+  onPricing,
+  onOpenLeaders
 }) {
   const [nameDraft, setNameDraft] = useState(user || 'guest');
   useEffect(() => setNameDraft(user || 'guest'), [user]);
@@ -1787,7 +2478,9 @@ function StatsView({
     className: "font-display font-black text-3xl mt-1.5"
   }, v), /*#__PURE__*/React.createElement("div", {
     className: "text-xs font-bold text-slate-400 mt-1 whitespace-pre-line leading-snug"
-  }, l)))), /*#__PURE__*/React.createElement("div", {
+  }, l)))), /*#__PURE__*/React.createElement(LeaderboardTeaser, {
+    onOpenLeaders: onOpenLeaders
+  }), /*#__PURE__*/React.createElement("div", {
     className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7"
   }, /*#__PURE__*/React.createElement("h2", {
     className: "font-display font-bold text-lg"
@@ -1851,6 +2544,205 @@ function StatsView({
   }, "\u2713 \u0432\u0435\u0440\u043D\u043E") : /*#__PURE__*/React.createElement("span", {
     className: "bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 px-2 py-1 rounded-full text-xs font-extrabold"
   }, "\u2717 \u043D\u0435\u0442"))))))));
+}
+
+/* ---------------- Logout confirm ---------------- */
+function LogoutConfirm({
+  name,
+  onClose,
+  onConfirm
+}) {
+  return /*#__PURE__*/React.createElement("div", {
+    className: "fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm grid place-items-center px-4",
+    onClick: onClose
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "pop-in w-full max-w-md bg-white dark:bg-slate-900 rounded-[28px] p-6 sm:p-8 shadow-2xl text-center",
+    onClick: e => e.stopPropagation()
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-5xl"
+  }, "\uD83D\uDC4B"), /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-black text-2xl mt-3"
+  }, "\u0412\u044B \u0442\u043E\u0447\u043D\u043E \u0445\u043E\u0442\u0438\u0442\u0435 \u0432\u044B\u0439\u0442\u0438 \u0438\u0437 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430?"), /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-500 dark:text-slate-400 font-semibold mt-2"
+  }, name ? /*#__PURE__*/React.createElement("span", null, "\u0412\u044B \u0432\u044B\u0439\u0434\u0435\u0442\u0435 \u0438\u0437 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430 \xAB", /*#__PURE__*/React.createElement("b", null, name), "\xBB. \u041F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0438 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0430 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0442\u0441\u044F \u2014 \u043C\u043E\u0436\u043D\u043E \u0431\u0443\u0434\u0435\u0442 \u0432\u043E\u0439\u0442\u0438 \u0441\u043D\u043E\u0432\u0430.") : 'Вы выйдете из текущего аккаунта. Прогресс и подписка сохранятся — можно будет войти снова.'), /*#__PURE__*/React.createElement("div", {
+    className: "grid grid-cols-2 gap-3 mt-6"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: onClose,
+    className: "py-3.5 rounded-2xl font-extrabold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 active:scale-95 transition"
+  }, "\u041E\u0442\u043C\u0435\u043D\u0430"), /*#__PURE__*/React.createElement("button", {
+    onClick: onConfirm,
+    className: "py-3.5 rounded-2xl font-extrabold bg-rose-600 text-white shadow-lg hover:bg-rose-500 active:scale-95 transition"
+  }, "\u0412\u044B\u0439\u0442\u0438"))));
+}
+
+/* ---------------- Leaderboard ---------------- */
+function useLeaderboardData() {
+  const [data, setData] = useState(null);
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    api('/api/leaderboard' + (tick ? '?force=1' : '')).then(d => {
+      if (alive) setData(d);
+    }).catch(() => {
+      if (alive) setData({
+        entries: [],
+        status: 'local',
+        mode: 'local',
+        message: 'Локальный режим',
+        can_push: false
+      });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [tick]);
+  const reload = () => setTick(t => t + 1);
+  return [data, reload];
+}
+function LeaderboardTeaser({
+  onOpenLeaders
+}) {
+  const [data] = useLeaderboardData();
+  const top = data && data.entries ? data.entries.slice(0, 3) : [];
+  return /*#__PURE__*/React.createElement("section", {
+    className: "bg-gradient-to-br from-amber-50 to-indigo-50 dark:from-amber-950/40 dark:to-indigo-950/40 border border-amber-200 dark:border-amber-900 rounded-3xl p-5 sm:p-6 fade-up"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex items-center justify-between gap-3 flex-wrap"
+  }, /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-bold text-lg sm:text-xl"
+  }, "\uD83C\uDFC6 \u041B\u0438\u0434\u0435\u0440\u044B"), /*#__PURE__*/React.createElement("button", {
+    onClick: onOpenLeaders,
+    className: "text-sm font-extrabold text-indigo-600 dark:text-indigo-400 hover:underline"
+  }, "\u0412\u0441\u044F \u0442\u0430\u0431\u043B\u0438\u0446\u0430 \u2192")), data === null ? /*#__PURE__*/React.createElement("p", {
+    className: "text-sm font-semibold text-slate-400 mt-3"
+  }, "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043C \u043B\u0438\u0434\u0435\u0440\u0431\u043E\u0440\u0434\u2026") : top.length === 0 ? /*#__PURE__*/React.createElement("p", {
+    className: "text-sm font-semibold text-slate-500 dark:text-slate-400 mt-3"
+  }, "\u041F\u043E\u043A\u0430 \u043F\u0443\u0441\u0442\u043E \u2014 \u0440\u0435\u0448\u0438\u0442\u0435 \u043F\u0435\u0440\u0432\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443, \u0447\u0442\u043E\u0431\u044B \u043F\u043E\u043F\u0430\u0441\u0442\u044C \u0432 \u043B\u0438\u0434\u0435\u0440\u044B!") : /*#__PURE__*/React.createElement("div", {
+    className: "grid sm:grid-cols-3 gap-3 mt-4"
+  }, top.map((e, i) => /*#__PURE__*/React.createElement("div", {
+    key: i,
+    className: "bg-white/80 dark:bg-slate-900/70 rounded-2xl px-4 py-3.5 flex items-center gap-3"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-2xl shrink-0"
+  }, ['🥇', '🥈', '🥉'][i]), /*#__PURE__*/React.createElement("div", {
+    className: "min-w-0"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "font-extrabold truncate"
+  }, e.name, e.is_premium && /*#__PURE__*/React.createElement("span", {
+    title: "Premium"
+  }, " \uD83D\uDC51"), e.demo && /*#__PURE__*/React.createElement("span", {
+    className: "ml-1.5 text-[10px] font-extrabold bg-slate-200 dark:bg-slate-700 text-slate-500 px-1.5 py-0.5 rounded-full align-middle"
+  }, "\u0414\u0415\u041C\u041E")), /*#__PURE__*/React.createElement("div", {
+    className: "text-xs font-bold text-slate-400"
+  }, e.xp, " XP \xB7 ", e.accuracy, "% \u0442\u043E\u0447\u043D\u043E\u0441\u0442\u0438"))))), data && data.status !== 'online' && /*#__PURE__*/React.createElement("p", {
+    className: "text-[11px] font-bold text-slate-400 mt-3"
+  }, "\uD83D\uDCBB \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C: \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u044B \u044D\u0442\u043E\u0433\u043E \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0430 \u0438 \u0434\u0435\u043C\u043E-\u0434\u0430\u043D\u043D\u044B\u0435."), data && data.status === 'online' && /*#__PURE__*/React.createElement("p", {
+    className: "text-[11px] font-bold text-emerald-600 dark:text-emerald-400 mt-3"
+  }, "\uD83C\uDF10 \u041E\u0431\u0449\u0438\u0439 \u043B\u0438\u0434\u0435\u0440\u0431\u043E\u0440\u0434 \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0438\u0440\u043E\u0432\u0430\u043D."));
+}
+function LeadersView({
+  token,
+  me,
+  showToast,
+  goHome
+}) {
+  const [data, reload] = useLeaderboardData();
+  const [busy, setBusy] = useState(false);
+  const push = async () => {
+    setBusy(true);
+    try {
+      const r = await api('/api/leaderboard/push', {
+        method: 'POST',
+        headers: authHeaders(token),
+        body: JSON.stringify({})
+      });
+      showToast(r.message || 'Лидерборд отправлен в общий банк');
+      reload();
+    } catch (ex) {
+      showToast(ex.message);
+    }
+    setBusy(false);
+  };
+  const medals = ['🥇', '🥈', '🥉'];
+  return /*#__PURE__*/React.createElement("div", {
+    className: "space-y-6 fade-up"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap items-end justify-between gap-3"
+  }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h1", {
+    className: "font-display font-black text-2xl sm:text-3xl"
+  }, "\uD83C\uDFC6 \u041B\u0438\u0434\u0435\u0440\u044B"), /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-500 dark:text-slate-400 font-semibold mt-1"
+  }, "\u041E\u0447\u043A\u0438: ", /*#__PURE__*/React.createElement("b", null, "+10"), " \u0437\u0430 \u0432\u0435\u0440\u043D\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443 \u0432 \u0442\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0435, ", /*#__PURE__*/React.createElement("b", null, "+20"), " \u0437\u0430 \u0432\u0435\u0440\u043D\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443 \u043D\u0430 \u044D\u043A\u0437\u0430\u043C\u0435\u043D\u0435, ", /*#__PURE__*/React.createElement("b", null, "+5"), " \u0431\u043E\u043D\u0443\u0441 \u0437\u0430 \u0441\u0435\u0440\u0438\u044E \u0438\u0437 3+ \u0432\u0435\u0440\u043D\u044B\u0445 \u043F\u043E\u0434\u0440\u044F\u0434.")), /*#__PURE__*/React.createElement("div", {
+    className: "flex gap-2 flex-wrap"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: reload,
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-extrabold px-4 py-2.5 rounded-xl active:scale-95 transition"
+  }, "\uD83D\uDD04 \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C"), /*#__PURE__*/React.createElement("button", {
+    onClick: push,
+    disabled: !data || !data.can_push || busy,
+    title: data && data.can_push ? 'Отправить объединённый лидерборд в общее хранилище' : 'Нужен GitHub PAT администратора или настройка внешнего хранилища в docs/config.js',
+    className: "bg-gradient-to-r from-amber-500 to-orange-500 text-white font-extrabold px-4 py-2.5 rounded-xl shadow-lg active:scale-95 transition disabled:opacity-40 disabled:shadow-none"
+  }, busy ? 'Отправляем…' : '⬆ В общий лидерборд'))), data === null ? /*#__PURE__*/React.createElement("div", {
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 text-center font-display font-bold text-slate-400"
+  }, "\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043C \u043B\u0438\u0434\u0435\u0440\u0431\u043E\u0440\u0434\u2026") : /*#__PURE__*/React.createElement(React.Fragment, null, data.status === 'online' ? /*#__PURE__*/React.createElement("div", {
+    className: "bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 rounded-2xl px-5 py-4 text-sm font-bold text-emerald-700 dark:text-emerald-300 fade-up"
+  }, "\uD83C\uDF10 \u041E\u0431\u0449\u0438\u0439 \u043B\u0438\u0434\u0435\u0440\u0431\u043E\u0440\u0434: ", data.message, data.synced_at ? ' · обновлено: ' + new Date(data.synced_at).toLocaleString('ru-RU') : '', ". \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0440\u0435\u0437\u0443\u043B\u044C\u0442\u0430\u0442\u044B \u0438\u0437 \u044D\u0442\u043E\u0433\u043E \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0430 \u043E\u0431\u044A\u0435\u0434\u0438\u043D\u0435\u043D\u044B \u0441 \u043E\u0431\u0449\u0438\u043C\u0438.") : data.status === 'error' ? /*#__PURE__*/React.createElement("div", {
+    className: "bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 rounded-2xl px-5 py-4 text-sm font-bold text-rose-700 dark:text-rose-300 fade-up"
+  }, "\u26A0 ", data.message, " \u041F\u043E\u043A\u0430\u0437\u0430\u043D\u044B \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0435 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u044B \u044D\u0442\u043E\u0433\u043E \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0430 \u0438 \u0434\u0435\u043C\u043E-\u0434\u0430\u043D\u043D\u044B\u0435.") : /*#__PURE__*/React.createElement("div", {
+    className: "bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 rounded-2xl px-5 py-4 text-sm font-bold text-amber-700 dark:text-amber-300 fade-up"
+  }, "\uD83D\uDCBB \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C: ", data.message || 'синхронизация не настроена', ". \u041F\u043E\u043A\u0430\u0437\u0430\u043D\u044B \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u044B \u044D\u0442\u043E\u0433\u043E \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0430 \u0438 \u0434\u0435\u043C\u043E-\u0434\u0430\u043D\u043D\u044B\u0435. \u041A\u0430\u043A \u0432\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u043E\u0431\u0449\u0438\u0439 \u043B\u0438\u0434\u0435\u0440\u0431\u043E\u0440\u0434 \u0431\u0435\u0437 \u0441\u0435\u0440\u0432\u0435\u0440\u0430 \u2014 \u0441\u043C. README (docs/config.js: GitHub / Supabase / \u0432\u043D\u0435\u0448\u043D\u0435\u0435 JSON-\u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0435)."), /*#__PURE__*/React.createElement("div", {
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7 overflow-x-auto shadow-sm"
+  }, /*#__PURE__*/React.createElement("table", {
+    className: "w-full text-sm min-w-[780px]"
+  }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", {
+    className: "text-left text-slate-400 border-b border-slate-100 dark:border-slate-800"
+  }, ['Место', 'Пользователь', 'Роль', 'Решено задач', 'Правильных ответов', 'Точность', 'Очки / XP', 'Premium'].map(h => /*#__PURE__*/React.createElement("th", {
+    key: h,
+    className: "py-2.5 pr-4 font-extrabold text-xs uppercase tracking-wide whitespace-nowrap"
+  }, h)))), /*#__PURE__*/React.createElement("tbody", null, data.entries.map((e, i) => {
+    const isMe = me && e.name === me.name;
+    return /*#__PURE__*/React.createElement("tr", {
+      key: i,
+      className: `border-b border-slate-50 dark:border-slate-800/60 font-semibold ${isMe ? 'bg-indigo-50 dark:bg-indigo-950/50' : ''}`
+    }, /*#__PURE__*/React.createElement("td", {
+      className: "py-3 pr-4 text-lg"
+    }, medals[i] || /*#__PURE__*/React.createElement("span", {
+      className: "font-display font-bold text-slate-400"
+    }, i + 1)), /*#__PURE__*/React.createElement("td", {
+      className: "py-3 pr-4"
+    }, /*#__PURE__*/React.createElement("b", null, e.name), isMe && /*#__PURE__*/React.createElement("span", {
+      className: "ml-2 text-[10px] font-extrabold bg-indigo-600 text-white px-1.5 py-0.5 rounded-full align-middle"
+    }, "\u0412\u042B"), e.demo && /*#__PURE__*/React.createElement("span", {
+      className: "ml-2 text-[10px] font-extrabold bg-slate-200 dark:bg-slate-700 text-slate-500 px-1.5 py-0.5 rounded-full align-middle"
+    }, "\u0414\u0415\u041C\u041E")), /*#__PURE__*/React.createElement("td", {
+      className: "py-3 pr-4"
+    }, /*#__PURE__*/React.createElement("span", {
+      className: `px-2 py-1 rounded-full text-xs font-extrabold ${e.role === 'admin' ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'}`
+    }, e.role)), /*#__PURE__*/React.createElement("td", {
+      className: "py-3 pr-4"
+    }, e.solved), /*#__PURE__*/React.createElement("td", {
+      className: "py-3 pr-4"
+    }, e.correct), /*#__PURE__*/React.createElement("td", {
+      className: "py-3 pr-4"
+    }, e.accuracy, "%"), /*#__PURE__*/React.createElement("td", {
+      className: "py-3 pr-4 font-display font-bold"
+    }, e.xp, " XP"), /*#__PURE__*/React.createElement("td", {
+      className: "py-3"
+    }, e.is_premium ? /*#__PURE__*/React.createElement("span", {
+      className: "bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 px-2 py-1 rounded-full text-xs font-extrabold"
+    }, "\uD83D\uDC51 Premium") : /*#__PURE__*/React.createElement("span", {
+      className: "text-slate-300 dark:text-slate-600"
+    }, "\u2014")));
+  }))), data.entries.length === 0 && /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-400 font-semibold text-sm py-4"
+  }, "\u041F\u043E\u043A\u0430 \u043F\u0443\u0441\u0442\u043E.")), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap gap-3"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: goHome,
+    className: "bg-indigo-600 text-white font-extrabold px-5 py-3 rounded-2xl active:scale-95 transition"
+  }, "\u2190 \u041A \u0437\u0430\u0434\u0430\u043D\u0438\u044F\u043C"), !data.can_push && /*#__PURE__*/React.createElement("p", {
+    className: "text-xs font-bold text-slate-400 self-center max-w-md"
+  }, "\u041A\u043D\u043E\u043F\u043A\u0430 \xAB\u0412 \u043E\u0431\u0449\u0438\u0439 \u043B\u0438\u0434\u0435\u0440\u0431\u043E\u0440\u0434\xBB \u0441\u0442\u0430\u043D\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u043D\u043E\u0439, \u043A\u043E\u0433\u0434\u0430 \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440 \u0443\u043A\u0430\u0436\u0435\u0442 GitHub PAT \u0432 \u0430\u0434\u043C\u0438\u043D\u043A\u0435 (\u0440\u0435\u0436\u0438\u043C GitHub) \u0438\u043B\u0438 \u0431\u0443\u0434\u0435\u0442 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043E \u0432\u043D\u0435\u0448\u043D\u0435\u0435 \u0445\u0440\u0430\u043D\u0438\u043B\u0438\u0449\u0435/Supabase \u0432 docs/config.js."))));
 }
 
 /* ---------------- Auth ---------------- */
@@ -2186,6 +3078,8 @@ function AdminView({
   });
   const [mine, setMine] = useState([]);
   const [busy, setBusy] = useState(false);
+  const [syncMsg, setSyncMsg] = useState('');
+  const importRef = useRef(null);
   const [users, setUsers] = useState(null);
   const isAdmin = !!(me && me.role === 'admin');
   const loadMine = async () => {
@@ -2268,7 +3162,8 @@ function AdminView({
         headers: hdrs,
         body: JSON.stringify(payload)
       });
-      showToast(`Задача добавлена (id ${r.id}) и сразу доступна в тренажёре!`);
+      setSyncMsg(r.syncMessage || 'Сохранено локально');
+      showToast(`Задача добавлена и сразу доступна в тренажёре · ${r.syncMessage || 'Сохранено локально'}`);
       setForm({
         section_id: '',
         exam_number: 1,
@@ -2292,7 +3187,7 @@ function AdminView({
   const del = async id => {
     if (!window.confirm('Удалить задачу безвозвратно?')) return;
     try {
-      await api(`/api/tasks/${id}`, {
+      const r = await api(`/api/tasks/${id}`, {
         method: 'DELETE',
         headers: {
           ...(token ? {
@@ -2301,11 +3196,50 @@ function AdminView({
           ...authHeaders(authToken)
         }
       });
-      showToast('Задача удалена');
+      setSyncMsg(r.syncMessage || 'Удалено локально');
+      showToast(r.syncMessage || 'Задача удалена');
       loadMine();
     } catch (e) {
       showToast(e.message);
     }
+  };
+  const exportTasks = async () => {
+    try {
+      const pkg = await api('/api/tasks/export-package');
+      const blob = new Blob([JSON.stringify(pkg, null, 2)], {
+        type: 'application/json'
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'physics-trainer-tasks.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      showToast(`Экспортировано задач: ${(pkg.tasks || []).length}`);
+    } catch (ex) {
+      showToast(ex.message);
+    }
+  };
+  const importTasks = async e => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const r = await api('/api/tasks/import', {
+        method: 'POST',
+        headers: authHeaders(authToken),
+        body: JSON.stringify(parsed)
+      });
+      setSyncMsg(r.syncMessage || 'Импортировано локально');
+      showToast(`Импортировано задач: ${r.imported || 0}${r.skipped ? ` (пропущено: ${r.skipped})` : ''} · ${r.syncMessage || ''}`);
+      loadMine();
+    } catch (ex) {
+      showToast('Не удалось импортировать: ' + ex.message);
+    }
+    e.target.value = '';
   };
   const inp = "w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-3 font-semibold outline-none focus:ring-2 ring-indigo-500";
   const lbl = "text-xs font-extrabold uppercase tracking-wide text-slate-400";
@@ -2315,7 +3249,7 @@ function AdminView({
     className: "font-display font-black text-2xl sm:text-3xl"
   }, "\u0410\u0434\u043C\u0438\u043D-\u043F\u0430\u043D\u0435\u043B\u044C"), /*#__PURE__*/React.createElement("p", {
     className: "text-slate-500 dark:text-slate-400 font-semibold mt-1"
-  }, "\u0414\u043E\u0431\u0430\u0432\u043B\u044F\u0439\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 \u0432 \u0431\u0430\u043D\u043A, \u0432\u0440\u0443\u0447\u043D\u0443\u044E \u0432\u043A\u043B\u044E\u0447\u0430\u0439\u0442\u0435 Premium \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044F\u043C \u0438 \u0443\u043F\u0440\u0430\u0432\u043B\u044F\u0439\u0442\u0435 \u0440\u043E\u043B\u044F\u043C\u0438. \u0414\u043B\u044F \u0437\u0430\u0434\u0430\u0447 \u0442\u0430\u043A\u0436\u0435 \u043F\u043E\u0434\u0445\u043E\u0434\u0438\u0442 \u0442\u043E\u043A\u0435\u043D ADMIN_TOKEN, \u0435\u0441\u043B\u0438 \u043E\u043D \u0437\u0430\u0434\u0430\u043D \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435.")), /*#__PURE__*/React.createElement("div", {
+  }, "\u0414\u043E\u0431\u0430\u0432\u043B\u044F\u0439\u0442\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 \u0432 \u0431\u0430\u043D\u043A, \u0432\u0440\u0443\u0447\u043D\u0443\u044E \u0432\u043A\u043B\u044E\u0447\u0430\u0439\u0442\u0435 Premium \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044F\u043C \u0438 \u0443\u043F\u0440\u0430\u0432\u043B\u044F\u0439\u0442\u0435 \u0440\u043E\u043B\u044F\u043C\u0438. \u0421 GitHub PAT \u0437\u0430\u0434\u0430\u0447\u0438 \u0438 \u043B\u0438\u0434\u0435\u0440\u0431\u043E\u0440\u0434 \u043C\u043E\u0436\u043D\u043E \u043E\u0442\u043F\u0440\u0430\u0432\u043B\u044F\u0442\u044C \u0432 \u043E\u0431\u0449\u0438\u0439 \u0431\u0430\u043D\u043A \u0434\u043B\u044F \u0432\u0441\u0435\u0445 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0435\u0439 \u0441\u0430\u0439\u0442\u0430.")), /*#__PURE__*/React.createElement("div", {
     className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7 shadow-sm"
   }, /*#__PURE__*/React.createElement("h2", {
     className: "font-display font-bold text-lg"
@@ -2383,12 +3317,16 @@ function AdminView({
     className: "block"
   }, /*#__PURE__*/React.createElement("span", {
     className: lbl
-  }, "\u0422\u043E\u043A\u0435\u043D \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u0430 (\u0435\u0441\u043B\u0438 \u0437\u0430\u0434\u0430\u043D)"), /*#__PURE__*/React.createElement("input", {
+  }, "GitHub Fine-grained PAT (Contents: Read & Write)"), /*#__PURE__*/React.createElement("input", {
     value: token,
     onChange: e => setToken(e.target.value),
-    placeholder: "\u043D\u0435\u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u043E",
+    placeholder: "\u0412\u0441\u0442\u0430\u0432\u044C\u0442\u0435 PAT \u0434\u043B\u044F \u043E\u0431\u0449\u0435\u0433\u043E \u0431\u0430\u043D\u043A\u0430",
     className: inp + " mt-1.5"
-  })), /*#__PURE__*/React.createElement("label", {
+  }), token ? /*#__PURE__*/React.createElement("span", {
+    className: "block text-xs font-bold text-emerald-600 dark:text-emerald-400 mt-2"
+  }, "\u2713 PAT \u0437\u0430\u0434\u0430\u043D: \u043D\u043E\u0432\u044B\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 \u0438 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u044F \u0431\u0443\u0434\u0443\u0442 \u043A\u043E\u043C\u043C\u0438\u0442\u0438\u0442\u044C\u0441\u044F \u0432 docs/data/custom_tasks.json \u2014 GitHub Pages \u043E\u0431\u043D\u043E\u0432\u0438\u0442\u0441\u044F \u0447\u0435\u0440\u0435\u0437 1\u20132 \u043C\u0438\u043D. \u0422\u043E\u043A\u0435\u043D \u0445\u0440\u0430\u043D\u0438\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0432 localStorage \u044D\u0442\u043E\u0433\u043E \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0430.") : /*#__PURE__*/React.createElement("span", {
+    className: "block text-xs font-bold text-amber-600 dark:text-amber-400 mt-2"
+  }, "\u26A0 PAT \u043D\u0435 \u0437\u0430\u0434\u0430\u043D: \u0437\u0430\u0434\u0430\u0447\u0430 \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E \u0432 \u044D\u0442\u043E\u043C \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0435. \u0427\u0442\u043E\u0431\u044B \u043F\u043E\u0434\u0435\u043B\u0438\u0442\u044C\u0441\u044F \u0441\u043E \u0432\u0441\u0435\u043C\u0438: GitHub \u2192 Settings \u2192 Developer settings \u2192 Fine-grained tokens \u2192 \u0442\u043E\u043A\u0435\u043D \u0441 \u043F\u0440\u0430\u0432\u043E\u043C Contents: Read and write \u043D\u0430 \u0440\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u0439 physics-trainer \u2014 \u0438 \u0432\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u0435\u0433\u043E \u0441\u044E\u0434\u0430.")), /*#__PURE__*/React.createElement("label", {
     className: "block"
   }, /*#__PURE__*/React.createElement("span", {
     className: lbl
@@ -2529,7 +3467,31 @@ function AdminView({
   })), /*#__PURE__*/React.createElement("button", {
     disabled: busy,
     className: "w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-4 rounded-2xl shadow-soft hover:scale-[1.01] active:scale-95 transition disabled:opacity-50"
-  }, busy ? 'Сохраняем…' : '＋ Добавить задачу в тренажёр')), /*#__PURE__*/React.createElement("div", {
+  }, busy ? 'Сохраняем…' : '＋ Добавить задачу в тренажёр'), syncMsg && /*#__PURE__*/React.createElement("div", {
+    className: "bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-900 rounded-2xl px-4 py-3 text-sm font-bold text-indigo-700 dark:text-indigo-300 fade-up"
+  }, syncMsg.includes('общий банк') ? '🌐 ' : '💻 ', syncMsg)), /*#__PURE__*/React.createElement("div", {
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7 shadow-sm"
+  }, /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-bold text-lg"
+  }, "\uD83D\uDCE6 \u042D\u043A\u0441\u043F\u043E\u0440\u0442 / \u0438\u043C\u043F\u043E\u0440\u0442 \u0437\u0430\u0434\u0430\u0447"), /*#__PURE__*/React.createElement("p", {
+    className: "text-sm text-slate-500 dark:text-slate-400 font-semibold mt-1.5"
+  }, "\u0420\u0435\u0437\u0435\u0440\u0432\u043D\u044B\u0439 \u0432\u0430\u0440\u0438\u0430\u043D\u0442 \u043E\u0431\u0449\u0435\u0433\u043E \u0431\u0430\u043D\u043A\u0430 \u0431\u0435\u0437 GitHub: \u0432\u044B\u0433\u0440\u0443\u0437\u0438\u0442\u0435 \u0441\u0432\u043E\u0438 \u0437\u0430\u0434\u0430\u0447\u0438 \u0432 JSON \u0438\u043B\u0438 \u0438\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u0443\u0439\u0442\u0435 \u0447\u0443\u0436\u043E\u0439 \u0444\u0430\u0439\u043B \u2014 \u0437\u0430\u0434\u0430\u0447\u0438 \u0441\u0440\u0430\u0437\u0443 \u043F\u043E\u044F\u0432\u044F\u0442\u0441\u044F \u0432 \u0442\u0440\u0435\u043D\u0430\u0436\u0451\u0440\u0435 \u044D\u0442\u043E\u0433\u043E \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0430 (\u0430 \u0441 PAT \u0435\u0449\u0451 \u0438 \u0443 \u0432\u0441\u0435\u0445)."), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap gap-3 mt-4"
+  }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: exportTasks,
+    className: "bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold px-5 py-3 rounded-2xl active:scale-95 transition"
+  }, "\u2B07 \u042D\u043A\u0441\u043F\u043E\u0440\u0442 \u0437\u0430\u0434\u0430\u0447 \u0432 JSON"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: () => importRef.current && importRef.current.click(),
+    className: "bg-slate-100 dark:bg-slate-800 font-extrabold px-5 py-3 rounded-2xl active:scale-95 transition"
+  }, "\u2B06 \u0418\u043C\u043F\u043E\u0440\u0442 \u0437\u0430\u0434\u0430\u0447 \u0438\u0437 JSON"), /*#__PURE__*/React.createElement("input", {
+    ref: importRef,
+    type: "file",
+    accept: "application/json,.json",
+    className: "hidden",
+    onChange: importTasks
+  }))), /*#__PURE__*/React.createElement("div", {
     className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7"
   }, /*#__PURE__*/React.createElement("h2", {
     className: "font-display font-bold text-lg"
