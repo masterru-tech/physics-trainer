@@ -2,7 +2,7 @@
 """Тренажёр по физике ЕГЭ — Flask + SQLite backend.
 Запуск: python app.py  (порт 5000, HOST/PORT из окружения)
 """
-import os, re, json, sqlite3, math, random, hashlib, hmac, base64, secrets
+import os, re, json, sqlite3, math, random, hashlib, hmac, base64, secrets, time
 from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, request, send_from_directory, abort
 
@@ -12,8 +12,20 @@ STATIC = os.path.join(BASE, "static")
 
 app = Flask(__name__, static_folder=STATIC, static_url_path="/static")
 
-# Секрет для подписи auth-токенов (в проде обязательно задайте SECRET_KEY в окружении)
-SECRET_KEY = os.environ.get("SECRET_KEY", "dev-secret-change-me")
+@app.after_request
+def _security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    return resp
+
+# Секрет для подписи auth-токенов (в проде обязательно задайте SECRET_KEY в окружении).
+# Если SECRET_KEY не задан — генерируем случайный при старте: токены нельзя подделать
+# по публичному коду, ценой сброса сессий при перезапуске.
+SECRET_KEY = os.environ.get("SECRET_KEY", "").strip()
+if not SECRET_KEY:
+    SECRET_KEY = secrets.token_hex(32)
+    print("ВНИМАНИЕ: SECRET_KEY не задан в окружении — сгенерирован временный секрет. "
+          "Сессии сбросятся при перезапуске; задайте SECRET_KEY в проде!", flush=True)
 FREE_DAILY_LIMIT = int(os.environ.get("FREE_DAILY_LIMIT", "10"))  # бесплатных задач в день без подписки
 
 # Канонические типы заданий + легаси-алиасы (старые значения single/multiple в БД)
@@ -185,10 +197,12 @@ def task_type_of(task):
 
 # ---------------------------------------------------------------- answer checking (server is source of truth)
 def parse_number(s):
-    """Извлечь первое число из ответа пользователя: '5 м/с', '2,5', '= 12' """
+    """Извлечь первое число из ответа пользователя: '5 м/с', '2,5', '= 12', '1 000', '.5' """
     if s is None: return None
     s = str(s).strip().replace("\u2212", "-").replace("−", "-")
-    m = re.search(r"-?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?", s)
+    s = re.sub(r"(\d)[ \u00a0\u202f](?=\d)", r"\1", s)
+    s = re.sub(r"(\d)[ \u00a0\u202f](?=\d)", r"\1", s)
+    m = re.search(r"[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?", s)
     if not m: return None
     try:
         return float(m.group(0).replace(",", "."))
@@ -258,15 +272,25 @@ def check_answer(task, user_answer):
 def today_str():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+PBKDF2_ITERATIONS = 600_000  # OWASP-рекомендация для PBKDF2-HMAC-SHA256
+
 def hash_password(password):
     salt = secrets.token_hex(16)
-    h = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 100_000).hex()
-    return f"{salt}${h}"
+    h = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), PBKDF2_ITERATIONS).hex()
+    return f"{salt}${PBKDF2_ITERATIONS}${h}"
 
 def verify_password(password, stored):
     try:
-        salt, h = stored.split("$", 1)
-        cand = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 100_000).hex()
+        parts = str(stored).split("$")
+        if len(parts) == 3:
+            salt, iters, h = parts
+            iters = int(iters)
+        elif len(parts) == 2:  # легаси-формат без числа итераций (100k)
+            salt, h = parts
+            iters = 100_000
+        else:
+            return False
+        cand = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), iters).hex()
         return hmac.compare_digest(cand, h)
     except Exception:
         return False
@@ -323,7 +347,7 @@ def is_unlimited(user_row):
 
 def usage_today(conn, user_name):
     today = today_str()
-    row = conn.execute("SELECT COUNT(DISTINCT task_id) FROM attempts WHERE user_name=? AND substr(created_at,1,10)=?",
+    row = conn.execute("SELECT COUNT(DISTINCT task_id) FROM attempts WHERE lower(user_name)=lower(?) AND substr(created_at,1,10)=?",
                        (user_name, today)).fetchone()
     return int(row[0]) if row else 0
 
@@ -347,7 +371,7 @@ def check_daily_limit(conn, user_name, new_task_ids, user_row=None):
         return True
     today = today_str()
     done = {r[0] for r in conn.execute(
-        "SELECT DISTINCT task_id FROM attempts WHERE user_name=? AND substr(created_at,1,10)=?",
+        "SELECT DISTINCT task_id FROM attempts WHERE lower(user_name)=lower(?) AND substr(created_at,1,10)=?",
         (user_name, today)).fetchall()}
     new_count = len({tid for tid in new_task_ids if tid is not None and tid not in done})
     return len(done) + new_count <= FREE_DAILY_LIMIT
@@ -395,7 +419,8 @@ def api_tasks():
     exam_number = request.args.get("exam_number", type=int)
     difficulty = request.args.get("difficulty", type=int)
     q = request.args.get("q", "")
-    limit = min(request.args.get("limit", 200, type=int), 500)
+    _lim = request.args.get("limit", 200, type=int) or 200
+    limit = max(1, min(_lim, 500))
     shuffle = request.args.get("shuffle") in ("1","true","True")
     where = []; params = []
     if section_id: where.append("section_id=?"); params.append(section_id)
@@ -459,19 +484,46 @@ def api_register():
     conn.close()
     return jsonify(token=token, user=pu), 201
 
+_login_fails = {}
+def _login_throttled(ip, name):
+    rec = _login_fails.get((ip, name.lower()))
+    if not rec: return False
+    cnt, first = rec
+    if time.time() - first > 60:
+        _login_fails.pop((ip, name.lower()), None)
+        return False
+    return cnt >= 5
+def _login_register_fail(ip, name):
+    k = (ip, name.lower()); now = time.time()
+    rec = _login_fails.get(k)
+    if rec and now - rec[1] <= 60:
+        _login_fails[k] = (rec[0] + 1, rec[1])
+    else:
+        _login_fails[k] = (1, now)
+    if len(_login_fails) > 10000:
+        _login_fails.clear()
+def _login_forget(ip, name):
+    _login_fails.pop((ip, name.lower()), None)
+
 @app.route("/api/auth/login", methods=["POST"])
 def api_login():
     data = request.get_json(silent=True) or {}
     name = (data.get("name") or data.get("username") or "").strip()[:60]
     password = data.get("password") or ""
+    ip = request.remote_addr or "?"
+    if _login_throttled(ip, name):
+        return jsonify(error="Слишком много попыток входа. Подождите минуту и повторите."), 429
     conn = db()
     user = conn.execute("SELECT * FROM users WHERE lower(name)=lower(?)", (name,)).fetchone()
     if not user or not (user["password_hash"] or ""):
         conn.close()
+        _login_register_fail(ip, name)
         return jsonify(error="Аккаунт «%s» на этом устройстве не найден. Аккаунты хранятся локально и не синхронизируются между устройствами: если аккаунт создан на другом устройстве, его здесь нет. Зарегистрируйтесь под другим именем." % name), 401
     if not verify_password(password, user["password_hash"]):
         conn.close()
+        _login_register_fail(ip, name)
         return jsonify(error="Неверный пароль для аккаунта «%s». Аккаунты локальные и не синхронизируются между устройствами — пароль от аккаунта с другого устройства здесь не подойдёт. Можно зарегистрироваться под другим именем." % user["name"]), 401
+    _login_forget(ip, name)
     token = make_token(user)
     pu = public_user(user)
     conn.close()
@@ -591,7 +643,7 @@ def api_check():
     conn.execute("""INSERT INTO attempts(user_name,task_id,section_id,exam_number,mode,user_answer,is_correct,used_hint,created_at)
                     VALUES(?,?,?,?,?,?,?,?,?)""",
                  (user_name, tid, task.get("section_id"), task.get("exam_number"), mode, str(user_answer)[:200], 1 if correct else 0, used_hint, now))
-    sync_free_counter(conn, user_name)
+    if auth_user: sync_free_counter(conn, user_name)
     conn.commit(); conn.close()
     reveal = (mode == "training")
     corr = task_correct_raw(task)
@@ -616,16 +668,20 @@ def api_stats():
         t,c = conn.execute("SELECT COUNT(*), COALESCE(SUM(is_correct),0) FROM attempts WHERE user_name=? AND section_id=?", (user, s["id"])).fetchone()
         per_section.append(dict(section_id=s["id"], name=s["name"], icon=s["icon"], attempts=t, correct=c,
                                 percent=round(100*c/t,1) if t else 0))
-    history = conn.execute("""SELECT a.*, t.question, t.topic FROM attempts a LEFT JOIN tasks t ON t.id=a.task_id
-                              WHERE a.user_name=? ORDER BY a.id DESC LIMIT 50""", (user,)).fetchall()
-    hist = []
-    for h in history:
-        d = dict(h)
-        d["question"] = (d.get("question") or "")[:160]
-        hist.append(d)
     urow = conn.execute("SELECT * FROM users WHERE name=?", (user,)).fetchone()
     au = current_user(conn)
     trusted_row = au if (au and au["name"] == user) else None
+    # историю отдаём владельцу сессии или чисто гостевому имени (без парольного аккаунта):
+    # чужую историю по ?user=<имя админа> без входа не показываем
+    show_history = bool(trusted_row) or (urow is None) or not (urow["password_hash"] or "")
+    hist = []
+    if show_history:
+        history = conn.execute("""SELECT a.*, t.question, t.topic FROM attempts a LEFT JOIN tasks t ON t.id=a.task_id
+                                  WHERE a.user_name=? ORDER BY a.id DESC LIMIT 50""", (user,)).fetchall()
+        for h in history:
+            d = dict(h)
+            d["question"] = (d.get("question") or "")[:160]
+            hist.append(d)
     lim = limits_info(conn, user, trusted_row)
     conn.close()
     return jsonify(user=user, total_attempts=total, correct_attempts=corr,
@@ -658,17 +714,56 @@ def api_create_task():
     if canon in ("single_choice", "multi_choice") and (not isinstance(options, list) or len(options) < 2):
         conn.close()
         return jsonify(error="Для тестовых типов нужны options — список из минимум 2 вариантов"), 400
+    try:
+        exam_number = int(data["exam_number"])
+    except Exception:
+        conn.close(); return jsonify(error="exam_number должен быть числом от 1 до 30"), 400
+    if not (1 <= exam_number <= 30):
+        conn.close(); return jsonify(error="exam_number должен быть от 1 до 30"), 400
+    try:
+        tolerance = float(data.get("tolerance", 0.02))
+    except Exception:
+        conn.close(); return jsonify(error="bad tolerance"), 400
+    if not (0 < tolerance <= 1):
+        conn.close(); return jsonify(error="tolerance должен быть в диапазоне (0, 1]"), 400
+    try:
+        difficulty = int(data.get("difficulty", 1))
+    except Exception:
+        conn.close(); return jsonify(error="bad difficulty"), 400
+    if not (1 <= difficulty <= 3):
+        conn.close(); return jsonify(error="difficulty должен быть от 1 до 3"), 400
+    question = str(data.get("question") or "")
+    if len(question) > 4000:
+        conn.close(); return jsonify(error="question слишком длинный (макс. 4000 символов)"), 400
+    if isinstance(options, list):
+        if len(options) > 8:
+            conn.close(); return jsonify(error="Слишком много вариантов ответа (макс. 8)"), 400
+        options = [str(o)[:500] for o in options]
+        if any(o == "" for o in options):
+            conn.close(); return jsonify(error="Пустой вариант ответа"), 400
     sec = conn.execute("SELECT id FROM sections WHERE id=?", (data["section_id"],)).fetchone()
     if not sec: conn.close(); return jsonify(error="bad section_id"), 400
     opts = json.dumps(options, ensure_ascii=False) if options else None
     correct_str = ",".join(str(x) for x in correct) if isinstance(correct, (list, tuple)) else str(correct)
+    if canon in ("single_choice", "multi_choice"):
+        exp_set = parse_index_set(correct_str)
+        if not exp_set or max(exp_set) > len(options or []):
+            conn.close(); return jsonify(error="Правильный ответ вне списка вариантов"), 400
+        if canon == "single_choice" and len(exp_set) != 1:
+            conn.close(); return jsonify(error="Для single_choice нужен ровно один правильный вариант"), 400
+    elif canon == "numeric":
+        if parse_number(correct_str) is None:
+            conn.close(); return jsonify(error="Правильный ответ numeric должен быть числом"), 400
+    elif canon == "short":
+        if not correct_str.strip() or len(correct_str) > 200:
+            conn.close(); return jsonify(error="Некорректный правильный ответ для short"), 400
     now = datetime.now(timezone.utc).isoformat()
     cur = conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,task_type,question,options,answer,correct_options,unit,tolerance,solution,hint,difficulty,source,created_at)
                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                     (int(data["section_id"]), int(data["exam_number"]), data.get("topic","Добавлено вручную"),
-                      LEGACY_BY_CANONICAL.get(canon, "numeric"), canon, data["question"], opts, correct_str, correct_str, data.get("unit",""),
-                      float(data.get("tolerance",0.02)), data.get("solution",""), data.get("hint",""),
-                      int(data.get("difficulty",1)), "admin", now))
+                     (int(data["section_id"]), exam_number, str(data.get("topic","Добавлено вручную"))[:200],
+                      LEGACY_BY_CANONICAL.get(canon, "numeric"), canon, question, opts, correct_str, correct_str, str(data.get("unit",""))[:100],
+                      tolerance, str(data.get("solution",""))[:4000], str(data.get("hint",""))[:4000],
+                      difficulty, "admin", now))
     conn.commit(); tid = cur.lastrowid; conn.close()
     return jsonify(ok=True, id=tid, task_type=canon, correct_options=correct_str), 201
 
@@ -703,6 +798,10 @@ def api_bulk_check():
     """Экзамен: массив {task_id, answer} -> результаты без промежуточного показа (сохраняет попытки с mode=exam)."""
     data = request.get_json(silent=True) or {}
     items = data.get("items") or []
+    if not isinstance(items, list): items = []
+    items = [it for it in items if isinstance(it, dict)]
+    if len(items) > 200:
+        return jsonify(error="Слишком много заданий в экзамене (макс. 200)"), 400
     conn = db()
     user, auth_user = resolve_user_name(data, conn)
     # дневной лимит: экзамен целиком должен помещаться в остаток бесплатных задач
@@ -726,7 +825,7 @@ def api_bulk_check():
         results.append({"task_id": tid, "correct": correct, "correct_answer": corr, "correct_options": corr,
                         "task_type": task_type_of(task),
                         "solution": task.get("solution",""), "hint": task.get("hint",""), "unit": task.get("unit","")})
-    sync_free_counter(conn, user)
+    if auth_user: sync_free_counter(conn, user)
     conn.commit(); conn.close()
     return jsonify(results=results)
 
