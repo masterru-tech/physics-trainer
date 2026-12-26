@@ -106,8 +106,8 @@ def init_db():
     count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
     if count < 150:
         seed_tasks(conn)
-    # примеры тестовых задач добавляем идемпотентно и для уже существующих БД
-    ensure_choice_examples(conn)
+    # Демо-задачи (flagship/choice_example) в базу НЕ сидятся: это только тестовые
+    # фикстуры в seed_data.py, на сайте и в админке они не показываются.
     conn.close()
 
 def _table_columns(conn, table):
@@ -135,31 +135,8 @@ def migrate(conn):
     conn.execute("UPDATE tasks SET correct_options=answer WHERE correct_options IS NULL OR correct_options=''")
     conn.commit()
 
-def ensure_choice_examples(conn):
-    """Гарантировать наличие примеров single_choice/multi_choice по всем разделам (идемпотентно)."""
-    try:
-        from seed_data import CHOICE_EXAMPLES
-    except Exception:
-        return
-    sec_ids = {r[1]: r[0] for r in conn.execute("SELECT id,name FROM sections").fetchall()}
-    now = datetime.now(timezone.utc).isoformat()
-    for t in CHOICE_EXAMPLES:
-        exists = conn.execute("SELECT id FROM tasks WHERE question=?", (t["question"],)).fetchone()
-        if exists:
-            continue
-        sid = sec_ids.get(t["section"])
-        if sid is None:
-            continue
-        conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,task_type,question,options,answer,correct_options,unit,tolerance,solution,hint,difficulty,source,created_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                     (sid, t["exam_number"], t.get("topic", ""), LEGACY_BY_CANONICAL.get(t["task_type"], "single"),
-                      t["task_type"], t["question"], json.dumps(t.get("options"), ensure_ascii=False),
-                      str(t["correct_options"]), str(t["correct_options"]), "", 0.02,
-                      t.get("solution", ""), t.get("hint", ""), int(t.get("difficulty", 1)), "choice_example", now))
-    conn.commit()
-
 def seed_tasks(conn):
-    from seed_data import generate_all, FLAGSHIP
+    from seed_data import generate_all
     conn.execute("DELETE FROM tasks")
     sec_ids = {r[1]: r[0] for r in conn.execute("SELECT id,name FROM sections").fetchall()}
     now = datetime.now(timezone.utc).isoformat()
@@ -176,17 +153,6 @@ def seed_tasks(conn):
                      (sid, t["exam_number"], t.get("topic",""), LEGACY_BY_CANONICAL.get(canon, "single"), canon, t["question"], opts,
                       str(t["answer"]), str(t.get("correct_options", t["answer"])), t.get("unit",""), float(t.get("tolerance",0.02)), t.get("solution",""),
                       t.get("hint",""), int(t.get("difficulty",1)), "bank", now))
-    # flagship: insert (may duplicate numbers, that's fine — extra rich tasks)
-    for t in FLAGSHIP:
-        sid = sec_ids.get(t["section"])
-        opts = json.dumps(t.get("options"), ensure_ascii=False) if t.get("options") else None
-        canon = canonical_type(t.get("task_type") or t.get("type", "numeric"))
-        corr = str(t.get("correct_options", t["answer"]))
-        conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,task_type,question,options,answer,correct_options,unit,tolerance,solution,hint,difficulty,source,created_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                     (sid, t["exam_number"], t.get("topic",""), LEGACY_BY_CANONICAL.get(canon, "numeric"), canon, t["question"], opts,
-                      corr, corr, t.get("unit",""), float(t.get("tolerance",0.02)), t.get("solution",""),
-                      t.get("hint",""), int(t.get("difficulty",3)), "flagship", now))
     conn.commit()
 
 def row_to_task(r, include_answer=False):
@@ -675,7 +641,7 @@ def api_create_task():
     conn = db()
     au = current_user(conn)
     is_admin = bool(au) and (au["role"] or "student") == "admin"
-    if admin_token and not token_ok and not is_admin:
+    if not token_ok and not is_admin:
         conn.close()
         return jsonify(error="admin token or admin account required"), 403
     # канонические имена типов; легаси single/multiple принимаются как алиасы
@@ -710,7 +676,8 @@ def api_delete_task(tid):
     conn = db()
     au = current_user(conn)
     is_admin = bool(au) and (au["role"] or "student") == "admin"
-    if admin_token and request.headers.get("X-Admin-Token","") != admin_token and not is_admin:
+    token_ok = bool(admin_token) and request.headers.get("X-Admin-Token","") == admin_token
+    if not token_ok and not is_admin:
         conn.close()
         return jsonify(error="admin token or admin account required"), 403
     conn.execute("DELETE FROM attempts WHERE task_id=?", (tid,))

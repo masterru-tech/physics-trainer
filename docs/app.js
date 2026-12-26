@@ -341,6 +341,9 @@ async function ptSyncCustomBankToGithub(message) {
     ok: true
   };
 }
+/* Демо-задачи (choice_example/flagship) исключены из публичного банка:
+     они остаются только тестовыми фикстурами в server/seed_data.py и не показываются на сайте. */
+const PT_DEMO_TASK_SOURCES = new Set(['choice_example', 'flagship']);
 function ptAllTasks() {
   const custom = LS.get('pt_custom_tasks', []);
   const deleted = new Set([].concat(LS.get('pt_deleted_tasks', []).map(String), (ptRemoteBank.hidden_ids || []).map(String)));
@@ -352,7 +355,7 @@ function ptAllTasks() {
   (ptBankFiles.tasks || []).forEach(put);
   (ptRemoteBank.tasks || []).forEach(put);
   custom.forEach(put);
-  return [...byId.values()].filter(t => !deleted.has(String(t.id)));
+  return [...byId.values()].filter(t => !deleted.has(String(t.id)) && !PT_DEMO_TASK_SOURCES.has(t.source));
 }
 function ptSectionsWithCounts() {
   const tasks = ptAllTasks();
@@ -1442,6 +1445,10 @@ const api = async (path, opts = {}) => {
     };
   }
   if (taskMatch && method === 'DELETE') {
+    const meDel = ptCurrentUser();
+    if (!meDel || meDel.role !== 'admin') fail(403, {
+      error: 'Удаление задач доступно только администратору'
+    });
     await ptEnsureRemoteBank();
     const id = taskMatch[1];
     const custom = LS.get('pt_custom_tasks', []);
@@ -2017,7 +2024,7 @@ function App() {
     className: "text-indigo-600 dark:text-indigo-400"
   }, "\u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D"))), /*#__PURE__*/React.createElement("nav", {
     className: "ml-auto flex items-center gap-1 sm:gap-2 text-xs sm:text-sm font-bold overflow-x-auto"
-  }, [['home', 'Задания'], ['variants', '🧪 Пробные ЕГЭ'], ['stats', 'Статистика'], ['leaders', '🏆 Лидеры'], ['pricing', '👑 Тарифы'], ['admin', 'Админка']].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
+  }, [['home', 'Задания'], ['variants', '🧪 Пробные ЕГЭ'], ['stats', 'Статистика'], ['leaders', '🏆 Лидеры'], ['pricing', '👑 Тарифы']].concat(me && me.role === 'admin' ? [['admin', 'Админка']] : []).map(([v, l]) => /*#__PURE__*/React.createElement("button", {
     key: v,
     onClick: () => go(v),
     className: `px-2.5 sm:px-3 py-2 rounded-xl whitespace-nowrap transition ${view === v || v === 'variants' && view === 'variant-runner' || v === 'home' && view === 'runner' ? 'bg-indigo-600 text-white shadow-soft' : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'}`
@@ -2118,15 +2125,19 @@ function App() {
     me: me,
     showToast: showToast,
     goHome: () => go('home')
-  }), view === 'admin' && /*#__PURE__*/React.createElement(AdminView, {
+  }), view === 'admin' && (me && me.role === 'admin' ? /*#__PURE__*/React.createElement(AdminView, {
     sections: sections,
     showToast: showToast,
     me: me,
     authToken: token,
     onOpenAuth: () => setAuthOpen(true)
-  })), /*#__PURE__*/React.createElement("footer", {
+  }) : /*#__PURE__*/React.createElement(AccessDenied, {
+    me: me,
+    onGoHome: () => go('home'),
+    onOpenAuth: () => setAuthOpen(true)
+  }))), /*#__PURE__*/React.createElement("footer", {
     className: "border-t border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-500 dark:text-slate-400 px-4"
-  }, "\u0422\u0440\u0435\u043D\u0430\u0436\u0451\u0440 \u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D \xB7 ", totalTasks || '180+', " \u0437\u0430\u0434\u0430\u0447 \u0441 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \xB7 \u043D\u043E\u043C\u0435\u0440\u0430 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 1\u201330 \xB7 \u0440\u0435\u0436\u0438\u043C\u044B \xAB\u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430\xBB \u0438 \xAB\u042D\u043A\u0437\u0430\u043C\u0435\u043D\xBB", me?.is_premium ? ' · у вас Premium 👑' : ' · бесплатно 10 задач в день', " \xB7 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438"), logoutOpen && /*#__PURE__*/React.createElement(LogoutConfirm, {
+  }, "\u0422\u0440\u0435\u043D\u0430\u0436\u0451\u0440 \u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D \xB7 ", totalTasks || '180+', " \u0437\u0430\u0434\u0430\u0447 \u0432 \u0431\u0430\u043D\u043A\u0435 \xB7 15 \u043F\u043E\u043B\u043D\u044B\u0445 \u043F\u0440\u043E\u0431\u043D\u044B\u0445 \u0432\u0430\u0440\u0438\u0430\u043D\u0442\u043E\u0432 (450 \u0437\u0430\u0434\u0430\u043D\u0438\u0439) \xB7 \u043D\u043E\u043C\u0435\u0440\u0430 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 1\u201330 \xB7 \u0440\u0435\u0436\u0438\u043C\u044B \xAB\u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430\xBB \u0438 \xAB\u042D\u043A\u0437\u0430\u043C\u0435\u043D\xBB", me?.is_premium ? ' · у вас Premium 👑' : ' · бесплатно 10 задач в день', " \xB7 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438"), logoutOpen && /*#__PURE__*/React.createElement(LogoutConfirm, {
     name: me ? me.name : '',
     onClose: () => setLogoutOpen(false),
     onConfirm: confirmLogout
@@ -2273,7 +2284,7 @@ function Home({
     className: "font-display font-black text-3xl sm:text-5xl leading-tight mt-3"
   }, "\u0420\u0435\u0448\u0430\u0439. \u041F\u0440\u043E\u0432\u0435\u0440\u044F\u0439.", /*#__PURE__*/React.createElement("br", null), "\u0421\u0434\u0430\u0432\u0430\u0439 \u043D\u0430 \u043C\u0430\u043A\u0441\u0438\u043C\u0443\u043C."), /*#__PURE__*/React.createElement("p", {
     className: "mt-4 text-white/85 font-medium sm:text-lg"
-  }, "495 \u0437\u0430\u0434\u0430\u0447 \u0441 \u043F\u043E\u0448\u0430\u0433\u043E\u0432\u044B\u043C\u0438 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \u0438 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430\u043C\u0438: \u043E\u0442 \u043A\u0438\u043D\u0435\u043C\u0430\u0442\u0438\u043A\u0438 \u0434\u043E \u0430\u0441\u0442\u0440\u043E\u0444\u0438\u0437\u0438\u043A\u0438. \u041C\u0433\u043D\u043E\u0432\u0435\u043D\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u0432 \u0442\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0435 \u2014 \u0447\u0435\u0441\u0442\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C \u044D\u043A\u0437\u0430\u043C\u0435\u043D\u0430 \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C."), /*#__PURE__*/React.createElement("div", {
+  }, "480 \u0437\u0430\u0434\u0430\u0447 \u0441 \u043F\u043E\u0448\u0430\u0433\u043E\u0432\u044B\u043C\u0438 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \u0438 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430\u043C\u0438: \u043E\u0442 \u043A\u0438\u043D\u0435\u043C\u0430\u0442\u0438\u043A\u0438 \u0434\u043E \u0430\u0441\u0442\u0440\u043E\u0444\u0438\u0437\u0438\u043A\u0438. \u041C\u0433\u043D\u043E\u0432\u0435\u043D\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u0432 \u0442\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0435 \u2014 \u0447\u0435\u0441\u0442\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C \u044D\u043A\u0437\u0430\u043C\u0435\u043D\u0430 \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C."), /*#__PURE__*/React.createElement("div", {
     className: "mt-6 flex flex-wrap gap-3"
   }, /*#__PURE__*/React.createElement("button", {
     onClick: () => quickStart('training'),
@@ -3956,7 +3967,7 @@ function LeadersView({
     className: "w-full text-sm min-w-[780px]"
   }, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", {
     className: "text-left text-slate-400 border-b border-slate-100 dark:border-slate-800"
-  }, ['Место', 'Пользователь', 'Роль', 'Решено задач', 'Правильных ответов', 'Точность', 'Очки / XP', 'Premium'].map(h => /*#__PURE__*/React.createElement("th", {
+  }, ['Место', 'Пользователь', 'Решено задач', 'Правильных ответов', 'Точность', 'Очки / XP', 'Premium'].map(h => /*#__PURE__*/React.createElement("th", {
     key: h,
     className: "py-2.5 pr-4 font-extrabold text-xs uppercase tracking-wide whitespace-nowrap"
   }, h)))), /*#__PURE__*/React.createElement("tbody", null, data.entries.map((e, i) => {
@@ -3975,10 +3986,6 @@ function LeadersView({
     }, "\u0412\u042B"), e.demo && /*#__PURE__*/React.createElement("span", {
       className: "ml-2 text-[10px] font-extrabold bg-slate-200 dark:bg-slate-700 text-slate-500 px-1.5 py-0.5 rounded-full align-middle"
     }, "\u0414\u0415\u041C\u041E")), /*#__PURE__*/React.createElement("td", {
-      className: "py-3 pr-4"
-    }, /*#__PURE__*/React.createElement("span", {
-      className: `px-2 py-1 rounded-full text-xs font-extrabold ${e.role === 'admin' ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'}`
-    }, e.role)), /*#__PURE__*/React.createElement("td", {
       className: "py-3 pr-4"
     }, e.solved), /*#__PURE__*/React.createElement("td", {
       className: "py-3 pr-4"
@@ -4308,6 +4315,29 @@ function PricingView({
 }
 
 /* ---------------- Admin ---------------- */
+function AccessDenied({
+  me,
+  onGoHome,
+  onOpenAuth
+}) {
+  return /*#__PURE__*/React.createElement("div", {
+    className: "max-w-lg mx-auto bg-white dark:bg-slate-900 border-2 border-rose-200 dark:border-rose-900 rounded-[28px] p-8 text-center mt-10 fade-up shadow-soft"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "text-6xl"
+  }, "\uD83D\uDD12"), /*#__PURE__*/React.createElement("h2", {
+    className: "font-display font-black text-2xl mt-3"
+  }, "\u0414\u043E\u0441\u0442\u0443\u043F \u0437\u0430\u043F\u0440\u0435\u0449\u0451\u043D"), /*#__PURE__*/React.createElement("p", {
+    className: "text-slate-500 dark:text-slate-400 font-semibold mt-2"
+  }, me ? 'Раздел «Админка» доступен только администраторам. Ваша текущая роль не даёт прав на управление задачами и пользователями.' : 'Раздел «Админка» доступен только администраторам. Войдите аккаунтом с ролью admin, чтобы продолжить.'), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-col sm:flex-row justify-center gap-3 mt-6"
+  }, /*#__PURE__*/React.createElement("button", {
+    onClick: onGoHome,
+    className: "bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold px-6 py-3.5 rounded-2xl shadow-lg active:scale-95 transition"
+  }, "\u2190 \u041D\u0430 \u0433\u043B\u0430\u0432\u043D\u0443\u044E"), !me && /*#__PURE__*/React.createElement("button", {
+    onClick: onOpenAuth,
+    className: "bg-slate-100 dark:bg-slate-800 font-extrabold px-6 py-3.5 rounded-2xl active:scale-95 transition"
+  }, "\u0412\u043E\u0439\u0442\u0438")));
+}
 function AdminView({
   sections,
   showToast,
@@ -4362,7 +4392,7 @@ function AdminView({
   const loadMine = async () => {
     try {
       const all = await api('/api/tasks?limit=500');
-      setMine(all.filter(t => t.source === 'admin' || t.source === 'flagship' || t.source === 'choice_example'));
+      setMine(all.filter(t => t.source === 'admin'));
     } catch (e) {}
   };
   useEffect(() => {
@@ -4784,7 +4814,7 @@ function AdminView({
     className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7"
   }, /*#__PURE__*/React.createElement("h2", {
     className: "font-display font-bold text-lg"
-  }, "\u0414\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043D\u044B\u0435, \u0444\u043B\u0430\u0433\u043C\u0430\u043D\u0441\u043A\u0438\u0435 \u0438 \u043F\u0440\u0438\u043C\u0435\u0440\u044B \u0442\u0435\u0441\u0442\u043E\u0432\u044B\u0445 \u0437\u0430\u0434\u0430\u0447 (", mine.length, ")"), /*#__PURE__*/React.createElement("div", {
+  }, "\u0414\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u043D\u044B\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 (", mine.length, ")"), /*#__PURE__*/React.createElement("div", {
     className: "space-y-3 mt-4"
   }, mine.map(t => /*#__PURE__*/React.createElement("div", {
     key: t.id,
@@ -4800,6 +4830,6 @@ function AdminView({
     className: "shrink-0 bg-rose-100 dark:bg-rose-950 text-rose-600 dark:text-rose-400 font-extrabold text-xs px-3 py-2 rounded-xl active:scale-95 transition"
   }, "\u0423\u0434\u0430\u043B\u0438\u0442\u044C"))), !mine.length && /*#__PURE__*/React.createElement("p", {
     className: "text-slate-400 font-semibold text-sm"
-  }, "\u041F\u043E\u043A\u0430 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435\u0442. \u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u043F\u0435\u0440\u0432\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443 \u0444\u043E\u0440\u043C\u043E\u0439 \u0432\u044B\u0448\u0435 \u2014 \u0438\u043B\u0438 \u0443\u0434\u0430\u043B\u044F\u0439\u0442\u0435 \u0444\u043B\u0430\u0433\u043C\u0430\u043D\u0441\u043A\u0438\u0435 \u043F\u0440\u0438\u043C\u0435\u0440\u044B, \u0435\u0441\u043B\u0438 \u043E\u043D\u0438 \u043D\u0435 \u043D\u0443\u0436\u043D\u044B."))));
+  }, "\u041F\u043E\u043A\u0430 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435\u0442. \u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u043F\u0435\u0440\u0432\u0443\u044E \u0437\u0430\u0434\u0430\u0447\u0443 \u0444\u043E\u0440\u043C\u043E\u0439 \u0432\u044B\u0448\u0435."))));
 }
 ReactDOM.createRoot(document.getElementById('root')).render(/*#__PURE__*/React.createElement(App, null));
