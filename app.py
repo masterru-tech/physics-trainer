@@ -2,8 +2,8 @@
 """Тренажёр по физике ЕГЭ — Flask + SQLite backend.
 Запуск: python app.py  (порт 5000, HOST/PORT из окружения)
 """
-import os, re, json, sqlite3, math, random
-from datetime import datetime, timezone
+import os, re, json, sqlite3, math, random, hashlib, hmac, base64, secrets
+from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, request, send_from_directory, abort
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -11,6 +11,20 @@ DB_PATH = os.path.join(BASE, "physics.db")
 STATIC = os.path.join(BASE, "static")
 
 app = Flask(__name__, static_folder=STATIC, static_url_path="/static")
+
+# Секрет для подписи auth-токенов (в проде обязательно задайте SECRET_KEY в окружении)
+SECRET_KEY = os.environ.get("SECRET_KEY", "dev-secret-change-me")
+FREE_DAILY_LIMIT = int(os.environ.get("FREE_DAILY_LIMIT", "10"))  # бесплатных задач в день без подписки
+
+# Канонические типы заданий + легаси-алиасы (старые значения single/multiple в БД)
+TYPE_ALIASES = {"single": "single_choice", "single_choice": "single_choice",
+                "multiple": "multi_choice", "multi_choice": "multi_choice",
+                "numeric": "numeric", "short": "short"}
+LEGACY_BY_CANONICAL = {"single_choice": "single", "multi_choice": "multiple",
+                       "numeric": "numeric", "short": "short"}
+
+def canonical_type(raw):
+    return TYPE_ALIASES.get(str(raw or "").strip().lower(), "numeric")
 
 SECTIONS_META = [
     # name, slug, icon, color classes keys, description, topics
@@ -45,9 +59,11 @@ def init_db():
         exam_number INTEGER NOT NULL,
         topic TEXT DEFAULT '',
         type TEXT NOT NULL DEFAULT 'single',
+        task_type TEXT NOT NULL DEFAULT 'numeric',
         question TEXT NOT NULL,
         options TEXT,
         answer TEXT NOT NULL,
+        correct_options TEXT DEFAULT '',
         unit TEXT DEFAULT '',
         tolerance REAL DEFAULT 0.02,
         solution TEXT DEFAULT '',
@@ -59,6 +75,11 @@ def init_db():
     CREATE TABLE IF NOT EXISTS users (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL UNIQUE,
+        password_hash TEXT DEFAULT '',
+        role TEXT NOT NULL DEFAULT 'student',
+        is_premium INTEGER NOT NULL DEFAULT 0,
+        free_tasks_used INTEGER NOT NULL DEFAULT 0,
+        free_day TEXT DEFAULT '',
         created_at TEXT DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS attempts (
@@ -81,10 +102,61 @@ def init_db():
         conn.execute("INSERT OR IGNORE INTO sections(name,slug,icon,description) VALUES(?,?,?,?)",
                      (name, slug, icon, desc))
     conn.commit()
+    migrate(conn)
     count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
     if count < 150:
         seed_tasks(conn)
+    # примеры тестовых задач добавляем идемпотентно и для уже существующих БД
+    ensure_choice_examples(conn)
     conn.close()
+
+def _table_columns(conn, table):
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+def migrate(conn):
+    """Миграция старой схемы (без task_type/correct_options и auth-полей users) на месте."""
+    tcols = _table_columns(conn, "tasks")
+    if "task_type" not in tcols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN task_type TEXT NOT NULL DEFAULT 'numeric'")
+    if "correct_options" not in tcols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN correct_options TEXT DEFAULT ''")
+    ucols = _table_columns(conn, "users")
+    for col, decl in [("password_hash", "TEXT DEFAULT ''"),
+                      ("role", "TEXT NOT NULL DEFAULT 'student'"),
+                      ("is_premium", "INTEGER NOT NULL DEFAULT 0"),
+                      ("free_tasks_used", "INTEGER NOT NULL DEFAULT 0"),
+                      ("free_day", "TEXT DEFAULT ''")]:
+        if col not in ucols:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {col} {decl}")
+    # backfill канонических типов и правильных ответов из легаси-полей
+    for legacy, canon in [("single", "single_choice"), ("multiple", "multi_choice")]:
+        conn.execute("UPDATE tasks SET task_type=? WHERE type=? AND (task_type IS NULL OR task_type='' OR task_type='numeric')",
+                     (canon, legacy))
+    conn.execute("UPDATE tasks SET correct_options=answer WHERE correct_options IS NULL OR correct_options=''")
+    conn.commit()
+
+def ensure_choice_examples(conn):
+    """Гарантировать наличие примеров single_choice/multi_choice по всем разделам (идемпотентно)."""
+    try:
+        from seed_data import CHOICE_EXAMPLES
+    except Exception:
+        return
+    sec_ids = {r[1]: r[0] for r in conn.execute("SELECT id,name FROM sections").fetchall()}
+    now = datetime.now(timezone.utc).isoformat()
+    for t in CHOICE_EXAMPLES:
+        exists = conn.execute("SELECT id FROM tasks WHERE question=?", (t["question"],)).fetchone()
+        if exists:
+            continue
+        sid = sec_ids.get(t["section"])
+        if sid is None:
+            continue
+        conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,task_type,question,options,answer,correct_options,unit,tolerance,solution,hint,difficulty,source,created_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     (sid, t["exam_number"], t.get("topic", ""), LEGACY_BY_CANONICAL.get(t["task_type"], "single"),
+                      t["task_type"], t["question"], json.dumps(t.get("options"), ensure_ascii=False),
+                      str(t["correct_options"]), str(t["correct_options"]), "", 0.02,
+                      t.get("solution", ""), t.get("hint", ""), int(t.get("difficulty", 1)), "choice_example", now))
+    conn.commit()
 
 def seed_tasks(conn):
     from seed_data import generate_all, FLAGSHIP
@@ -98,19 +170,22 @@ def seed_tasks(conn):
         sid = sec_ids.get(sec_name)
         if sid is None: continue
         opts = json.dumps(t.get("options"), ensure_ascii=False) if t.get("options") else None
-        conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,question,options,answer,unit,tolerance,solution,hint,difficulty,source,created_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                     (sid, t["exam_number"], t.get("topic",""), t.get("type","single"), t["question"], opts,
-                      str(t["answer"]), t.get("unit",""), float(t.get("tolerance",0.02)), t.get("solution",""),
+        canon = canonical_type(t.get("task_type") or t.get("type", "single"))
+        conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,task_type,question,options,answer,correct_options,unit,tolerance,solution,hint,difficulty,source,created_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     (sid, t["exam_number"], t.get("topic",""), LEGACY_BY_CANONICAL.get(canon, "single"), canon, t["question"], opts,
+                      str(t["answer"]), str(t.get("correct_options", t["answer"])), t.get("unit",""), float(t.get("tolerance",0.02)), t.get("solution",""),
                       t.get("hint",""), int(t.get("difficulty",1)), "bank", now))
     # flagship: insert (may duplicate numbers, that's fine — extra rich tasks)
     for t in FLAGSHIP:
         sid = sec_ids.get(t["section"])
         opts = json.dumps(t.get("options"), ensure_ascii=False) if t.get("options") else None
-        conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,question,options,answer,unit,tolerance,solution,hint,difficulty,source,created_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                     (sid, t["exam_number"], t.get("topic",""), t["type"], t["question"], opts,
-                      str(t["answer"]), t.get("unit",""), float(t.get("tolerance",0.02)), t.get("solution",""),
+        canon = canonical_type(t.get("task_type") or t.get("type", "numeric"))
+        corr = str(t.get("correct_options", t["answer"]))
+        conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,task_type,question,options,answer,correct_options,unit,tolerance,solution,hint,difficulty,source,created_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     (sid, t["exam_number"], t.get("topic",""), LEGACY_BY_CANONICAL.get(canon, "numeric"), canon, t["question"], opts,
+                      corr, corr, t.get("unit",""), float(t.get("tolerance",0.02)), t.get("solution",""),
                       t.get("hint",""), int(t.get("difficulty",3)), "flagship", now))
     conn.commit()
 
@@ -120,10 +195,27 @@ def row_to_task(r, include_answer=False):
         d["options"] = json.loads(d["options"]) if d["options"] else None
     except Exception:
         d["options"] = None
+    # канонический тип: task_type приоритетнее легаси type
+    canon = canonical_type(d.get("task_type") or d.get("type"))
+    d["task_type"] = canon
+    d["type"] = canon  # фронт работает с каноническими именами (single_choice/multi_choice/numeric)
+    if not d.get("correct_options"):
+        d["correct_options"] = d.get("answer", "")
     if not include_answer:
         d.pop("answer", None)
+        d.pop("correct_options", None)
         d.pop("solution", None)
     return d
+
+def task_correct_raw(task):
+    """Правильный ответ задачи: correct_options приоритетнее легаси answer."""
+    v = task.get("correct_options")
+    if v in (None, ""):
+        v = task.get("answer", "")
+    return str(v)
+
+def task_type_of(task):
+    return canonical_type(task.get("task_type") or task.get("type"))
 
 # ---------------------------------------------------------------- answer checking (server is source of truth)
 def parse_number(s):
@@ -161,9 +253,9 @@ def parse_index_set(s):
     return out
 
 def check_answer(task, user_answer):
-    """task: dict with type, answer, tolerance. Returns (bool, normalized_correct_display)"""
-    ttype = (task.get("type") or "single").lower()
-    correct_raw = str(task.get("answer",""))
+    """task: dict с task_type/type (numeric|single_choice|multi_choice|short; легаси single/multiple тоже принимаются)."""
+    ttype = task_type_of(task)
+    correct_raw = task_correct_raw(task)
     if ttype == "numeric":
         got = parse_number(user_answer)
         exp = parse_number(correct_raw)
@@ -172,7 +264,7 @@ def check_answer(task, user_answer):
         if exp == 0:
             return abs(got) < 1e-9
         return abs(got - exp) <= abs(exp) * tol + 1e-12
-    elif ttype == "multiple":
+    elif ttype == "multi_choice":
         exp_set = parse_index_set(correct_raw)
         got_set = parse_index_set(user_answer)
         return got_set == exp_set and len(exp_set) > 0
@@ -196,13 +288,125 @@ def check_answer(task, user_answer):
             return int(gn)==int(en)
         return u == e
 
+# ---------------------------------------------------------------- auth & limits
+def today_str():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+def hash_password(password):
+    salt = secrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 100_000).hex()
+    return f"{salt}${h}"
+
+def verify_password(password, stored):
+    try:
+        salt, h = stored.split("$", 1)
+        cand = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 100_000).hex()
+        return hmac.compare_digest(cand, h)
+    except Exception:
+        return False
+
+def make_token(user):
+    payload = json.dumps({"uid": user["id"], "name": user["name"], "role": user["role"] or "student",
+                          "exp": int((datetime.now(timezone.utc) + timedelta(days=30)).timestamp())},
+                         separators=(",", ":")).encode()
+    body = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+    sig = hmac.new(SECRET_KEY.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+def verify_token(token):
+    try:
+        body, sig = token.split(".", 1)
+        exp_sig = hmac.new(SECRET_KEY.encode(), body.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, exp_sig):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        if payload.get("exp", 0) < int(datetime.now(timezone.utc).timestamp()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+def public_user(row):
+    if row is None:
+        return None
+    d = dict(row)
+    return {"id": d.get("id"), "name": d.get("name"), "role": d.get("role") or "student",
+            "is_premium": bool(d.get("is_premium")), "free_tasks_used": int(d.get("free_tasks_used") or 0),
+            "free_day": d.get("free_day") or "", "created_at": d.get("created_at") or ""}
+
+def current_user(conn):
+    """Пользователь из Bearer-токена (или None для гостей)."""
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        payload = verify_token(auth[7:].strip())
+        if payload:
+            row = conn.execute("SELECT * FROM users WHERE id=?", (payload.get("uid"),)).fetchone()
+            if row:
+                return row
+    return None
+
+def get_or_create_user(conn, name):
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("INSERT OR IGNORE INTO users(name,created_at) VALUES(?,?)", (name, now))
+    return conn.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+
+def is_unlimited(user_row):
+    if user_row is None:
+        return False
+    return (user_row["role"] or "student") == "admin" or bool(user_row["is_premium"])
+
+def usage_today(conn, user_name):
+    today = today_str()
+    row = conn.execute("SELECT COUNT(DISTINCT task_id) FROM attempts WHERE user_name=? AND substr(created_at,1,10)=?",
+                       (user_name, today)).fetchone()
+    return int(row[0]) if row else 0
+
+def limits_info(conn, user_name, user_row=None):
+    if user_row is None:
+        user_row = conn.execute("SELECT * FROM users WHERE name=?", (user_name,)).fetchone()
+    used = usage_today(conn, user_name)
+    unlimited = is_unlimited(user_row)
+    return {"user": user_name, "used_today": used, "limit": None if unlimited else FREE_DAILY_LIMIT,
+            "remaining": None if unlimited else max(0, FREE_DAILY_LIMIT - used),
+            "is_premium": bool(user_row["is_premium"]) if user_row else False,
+            "role": (user_row["role"] or "student") if user_row else "student",
+            "unlimited": unlimited, "day": today_str()}
+
+def check_daily_limit(conn, user_name, new_task_ids, user_row=None):
+    """True если в пределах бесплатного дневного лимита. Новые задачи = ещё не решённые сегодня."""
+    if user_row is None:
+        user_row = conn.execute("SELECT * FROM users WHERE name=?", (user_name,)).fetchone()
+    if is_unlimited(user_row):
+        return True
+    today = today_str()
+    done = {r[0] for r in conn.execute(
+        "SELECT DISTINCT task_id FROM attempts WHERE user_name=? AND substr(created_at,1,10)=?",
+        (user_name, today)).fetchall()}
+    new_count = len({tid for tid in new_task_ids if tid is not None and tid not in done})
+    return len(done) + new_count <= FREE_DAILY_LIMIT
+
+def sync_free_counter(conn, user_name):
+    """Синхронизировать free_tasks_used/free_day пользователя с фактическим использованием сегодня."""
+    used = usage_today(conn, user_name)
+    conn.execute("UPDATE users SET free_tasks_used=?, free_day=? WHERE name=?", (used, today_str(), user_name))
+
+def limit_blocked_response(conn, user_name, user_row=None):
+    info = limits_info(conn, user_name, user_row)
+    return jsonify(error="daily_limit",
+                   message=f"Бесплатный лимит исчерпан: решено {info['used_today']} из {FREE_DAILY_LIMIT} задач на сегодня. Оформите подписку, чтобы продолжить.",
+                   used_today=info["used_today"], limit=FREE_DAILY_LIMIT, remaining=0,
+                   pricing_url="/pricing"), 402
+
 # ---------------------------------------------------------------- API
 @app.route("/api/health")
 def health():
     conn = db()
     n = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+    by_type = {r[0]: r[1] for r in conn.execute(
+        "SELECT task_type, COUNT(*) FROM tasks GROUP BY task_type").fetchall()}
     conn.close()
-    return jsonify(ok=True, tasks=n, time=datetime.now(timezone.utc).isoformat())
+    return jsonify(ok=True, tasks=n, by_type=by_type, free_daily_limit=FREE_DAILY_LIMIT,
+                   time=datetime.now(timezone.utc).isoformat())
 
 @app.route("/api/sections")
 def api_sections():
@@ -254,30 +458,179 @@ def api_task(tid):
     if not r: abort(404)
     return jsonify(row_to_task(r, include_answer=False))
 
+@app.route("/api/auth/register", methods=["POST"])
+def api_register():
+    data = request.get_json(silent=True) or {}
+    name = (data.get("name") or data.get("username") or "").strip()[:60]
+    password = data.get("password") or ""
+    if len(name) < 2:
+        return jsonify(error="Имя пользователя должно быть не короче 2 символов"), 400
+    if len(password) < 4:
+        return jsonify(error="Пароль должен быть не короче 4 символов"), 400
+    conn = db()
+    existing = conn.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+    now = datetime.now(timezone.utc).isoformat()
+    if existing and (existing["password_hash"] or ""):
+        conn.close()
+        return jsonify(error="Пользователь с таким именем уже существует — войдите через «Вход»"), 409
+    # первый зарегистрированный пользователь становится администратором (bootstrap для демо/первого запуска)
+    has_admin = conn.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0] > 0
+    role = "student" if has_admin else "admin"
+    pw_hash = hash_password(password)
+    if existing:
+        # легаси-строка без пароля (создана попытками гостя) — «забираем» аккаунт
+        conn.execute("UPDATE users SET password_hash=?, role=? WHERE id=?", (pw_hash, role, existing["id"]))
+        uid = existing["id"]
+    else:
+        cur = conn.execute("INSERT INTO users(name,password_hash,role,created_at) VALUES(?,?,?,?)",
+                           (name, pw_hash, role, now))
+        uid = cur.lastrowid
+    conn.commit()
+    user = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    token = make_token(user)
+    pu = public_user(user)
+    conn.close()
+    return jsonify(token=token, user=pu), 201
+
+@app.route("/api/auth/login", methods=["POST"])
+def api_login():
+    data = request.get_json(silent=True) or {}
+    name = (data.get("name") or data.get("username") or "").strip()[:60]
+    password = data.get("password") or ""
+    conn = db()
+    user = conn.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+    if not user or not (user["password_hash"] or ""):
+        conn.close()
+        return jsonify(error="Пользователь не найден или у аккаунта нет пароля. Зарегистрируйтесь."), 401
+    if not verify_password(password, user["password_hash"]):
+        conn.close()
+        return jsonify(error="Неверный пароль"), 401
+    token = make_token(user)
+    pu = public_user(user)
+    conn.close()
+    return jsonify(token=token, user=pu)
+
+@app.route("/api/auth/me")
+def api_me():
+    conn = db()
+    user = current_user(conn)
+    if not user:
+        conn.close()
+        return jsonify(error="not authenticated"), 401
+    info = limits_info(conn, user["name"], user)
+    pu = public_user(user)
+    conn.close()
+    return jsonify(user=pu, limits=info)
+
+@app.route("/api/limits")
+def api_limits():
+    """Дневной лимит для текущего пользователя: по токену или по имени гостя (?user=)."""
+    conn = db()
+    user = current_user(conn)
+    if user:
+        info = limits_info(conn, user["name"], user)
+        pu = public_user(user)
+        conn.close()
+        return jsonify(user=pu["name"], limits=info, account=pu)
+    name = (request.args.get("user") or "guest").strip()[:60] or "guest"
+    row = conn.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+    info = limits_info(conn, name, row)
+    conn.close()
+    return jsonify(user=name, limits=info, account=None)
+
+@app.route("/api/premium/demo-activate", methods=["POST"])
+def api_demo_activate():
+    """Заглушка оплаты: демо-активация Premium для залогиненного пользователя (реальный шлюз не подключён)."""
+    conn = db()
+    user = current_user(conn)
+    if not user:
+        conn.close()
+        return jsonify(error="Войдите в аккаунт, чтобы оформить подписку"), 401
+    conn.execute("UPDATE users SET is_premium=1 WHERE id=?", (user["id"],))
+    conn.commit()
+    row = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+    info = limits_info(conn, row["name"], row)
+    pu = public_user(row)
+    conn.close()
+    return jsonify(ok=True, demo=True, user=pu, limits=info)
+
+@app.route("/api/admin/users")
+def api_admin_users():
+    conn = db()
+    admin = current_user(conn)
+    if not admin or (admin["role"] or "student") != "admin":
+        conn.close()
+        return jsonify(error="Требуются права администратора (войдите аккаунтом с ролью admin)"), 403
+    rows = conn.execute("SELECT * FROM users ORDER BY id").fetchall()
+    out = []
+    for r in rows:
+        pu = public_user(r)
+        pu["limits"] = limits_info(conn, r["name"], r)
+        pu["has_password"] = bool(r["password_hash"])
+        out.append(pu)
+    conn.close()
+    return jsonify(out)
+
+@app.route("/api/admin/users/<int:uid>", methods=["POST"])
+def api_admin_update_user(uid):
+    conn = db()
+    admin = current_user(conn)
+    if not admin or (admin["role"] or "student") != "admin":
+        conn.close()
+        return jsonify(error="Требуются права администратора"), 403
+    target = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    if not target:
+        conn.close()
+        return jsonify(error="user not found"), 404
+    data = request.get_json(silent=True) or {}
+    if "is_premium" in data:
+        conn.execute("UPDATE users SET is_premium=? WHERE id=?", (1 if data["is_premium"] else 0, uid))
+    if data.get("role") in ("student", "admin"):
+        conn.execute("UPDATE users SET role=? WHERE id=?", (data["role"], uid))
+    conn.commit()
+    row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    conn.close()
+    return jsonify(ok=True, user=public_user(row))
+
+def resolve_user_name(data, conn):
+    """Имя для попыток/лимитов: приоритет — авторизованный пользователь из токена."""
+    u = current_user(conn)
+    if u:
+        return u["name"], u
+    name = ((data or {}).get("user") or "guest")
+    name = str(name).strip()[:60] or "guest"
+    return name, None
+
 @app.route("/api/check", methods=["POST"])
 def api_check():
     data = request.get_json(silent=True) or {}
     tid = data.get("task_id")
     user_answer = data.get("answer", "")
-    user_name = (data.get("user") or "guest").strip()[:60] or "guest"
     mode = data.get("mode") or "training"
     used_hint = 1 if data.get("used_hint") else 0
     conn = db()
+    user_name, auth_user = resolve_user_name(data, conn)
+    # дневной бесплатный лимит (админ и Premium — без ограничений)
+    if not check_daily_limit(conn, user_name, [tid], auth_user):
+        resp = limit_blocked_response(conn, user_name, auth_user)
+        conn.close()
+        return resp
     r = conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
     if not r:
         conn.close(); return jsonify(error="task not found"), 404
     task = dict(r)
     correct = check_answer(task, user_answer)
-    # save attempt (always except pure exam preview? save with mode)
     now = datetime.now(timezone.utc).isoformat()
-    conn.execute("INSERT OR IGNORE INTO users(name,created_at) VALUES(?,?)", (user_name, now))
+    get_or_create_user(conn, user_name)
     conn.execute("""INSERT INTO attempts(user_name,task_id,section_id,exam_number,mode,user_answer,is_correct,used_hint,created_at)
                     VALUES(?,?,?,?,?,?,?,?,?)""",
                  (user_name, tid, task.get("section_id"), task.get("exam_number"), mode, str(user_answer)[:200], 1 if correct else 0, used_hint, now))
+    sync_free_counter(conn, user_name)
     conn.commit(); conn.close()
-    # reveal solution only in training mode or when correct? Frontend decides; API returns solution for training & exam-results phase flag
     reveal = (mode == "training")
-    resp = {"correct": correct, "task_id": tid, "correct_answer": task.get("answer"), "unit": task.get("unit","")}
+    corr = task_correct_raw(task)
+    resp = {"correct": correct, "task_id": tid, "correct_answer": corr, "correct_options": corr,
+            "task_type": task_type_of(task), "unit": task.get("unit","")}
     if reveal:
         resp["solution"] = task.get("solution","")
         resp["hint"] = task.get("hint","")
@@ -304,42 +657,62 @@ def api_stats():
         d = dict(h)
         d["question"] = (d.get("question") or "")[:160]
         hist.append(d)
+    urow = conn.execute("SELECT * FROM users WHERE name=?", (user,)).fetchone()
+    lim = limits_info(conn, user, urow)
     conn.close()
     return jsonify(user=user, total_attempts=total, correct_attempts=corr,
                    percent=round(100*corr/total,1) if total else 0,
                    unique_solved=uniq_solved, mastered=mastered,
-                   per_section=per_section, history=hist)
+                   per_section=per_section, history=hist,
+                   limits=lim, account=public_user(urow) if urow else None)
 
 @app.route("/api/tasks", methods=["POST"])
 def api_create_task():
     data = request.get_json(silent=True) or {}
-    # simple admin token: header X-Admin-Token == env ADMIN_TOKEN if set; default open for local trainer with warning
+    # доступ: заголовок X-Admin-Token == env ADMIN_TOKEN (если задан) ИЛИ Bearer-токен администратора
     admin_token = os.environ.get("ADMIN_TOKEN","")
-    if admin_token and request.headers.get("X-Admin-Token","") != admin_token:
-        return jsonify(error="admin token required"), 403
-    required = ["section_id","exam_number","type","question","answer"]
-    for f in required:
-        if data.get(f) in (None,""): return jsonify(error=f"missing {f}"), 400
+    token_ok = bool(admin_token) and request.headers.get("X-Admin-Token","") == admin_token
     conn = db()
+    au = current_user(conn)
+    is_admin = bool(au) and (au["role"] or "student") == "admin"
+    if admin_token and not token_ok and not is_admin:
+        conn.close()
+        return jsonify(error="admin token or admin account required"), 403
+    # канонические имена типов; легаси single/multiple принимаются как алиасы
+    canon = canonical_type(data.get("task_type") or data.get("type"))
+    correct = data.get("correct_options")
+    if correct in (None, ""):
+        correct = data.get("answer")
+    if data.get("section_id") in (None, "") or data.get("exam_number") in (None, "") or not (data.get("question") or "") or correct in (None, ""):
+        conn.close()
+        return jsonify(error="missing required field: section_id / exam_number / question / correct_options (answer)"), 400
+    options = data.get("options")
+    if canon in ("single_choice", "multi_choice") and (not isinstance(options, list) or len(options) < 2):
+        conn.close()
+        return jsonify(error="Для тестовых типов нужны options — список из минимум 2 вариантов"), 400
     sec = conn.execute("SELECT id FROM sections WHERE id=?", (data["section_id"],)).fetchone()
     if not sec: conn.close(); return jsonify(error="bad section_id"), 400
-    opts = json.dumps(data.get("options"), ensure_ascii=False) if data.get("options") else None
+    opts = json.dumps(options, ensure_ascii=False) if options else None
+    correct_str = ",".join(str(x) for x in correct) if isinstance(correct, (list, tuple)) else str(correct)
     now = datetime.now(timezone.utc).isoformat()
-    cur = conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,question,options,answer,unit,tolerance,solution,hint,difficulty,source,created_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+    cur = conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,task_type,question,options,answer,correct_options,unit,tolerance,solution,hint,difficulty,source,created_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                      (int(data["section_id"]), int(data["exam_number"]), data.get("topic","Добавлено вручную"),
-                      data["type"], data["question"], opts, str(data["answer"]), data.get("unit",""),
+                      LEGACY_BY_CANONICAL.get(canon, "numeric"), canon, data["question"], opts, correct_str, correct_str, data.get("unit",""),
                       float(data.get("tolerance",0.02)), data.get("solution",""), data.get("hint",""),
                       int(data.get("difficulty",1)), "admin", now))
     conn.commit(); tid = cur.lastrowid; conn.close()
-    return jsonify(ok=True, id=tid), 201
+    return jsonify(ok=True, id=tid, task_type=canon, correct_options=correct_str), 201
 
 @app.route("/api/tasks/<int:tid>", methods=["DELETE"])
 def api_delete_task(tid):
     admin_token = os.environ.get("ADMIN_TOKEN","")
-    if admin_token and request.headers.get("X-Admin-Token","") != admin_token:
-        return jsonify(error="admin token required"), 403
     conn = db()
+    au = current_user(conn)
+    is_admin = bool(au) and (au["role"] or "student") == "admin"
+    if admin_token and request.headers.get("X-Admin-Token","") != admin_token and not is_admin:
+        conn.close()
+        return jsonify(error="admin token or admin account required"), 403
     conn.execute("DELETE FROM attempts WHERE task_id=?", (tid,))
     conn.execute("DELETE FROM tasks WHERE id=?", (tid,))
     conn.commit(); conn.close()
@@ -348,19 +721,28 @@ def api_delete_task(tid):
 @app.route("/api/reset-stats", methods=["POST"])
 def api_reset():
     data = request.get_json(silent=True) or {}
-    user = (data.get("user") or "guest").strip()
-    conn = db(); conn.execute("DELETE FROM attempts WHERE user_name=?", (user,)); conn.commit(); conn.close()
+    conn = db()
+    user, _au = resolve_user_name(data, conn)
+    conn.execute("DELETE FROM attempts WHERE user_name=?", (user,))
+    get_or_create_user(conn, user)
+    sync_free_counter(conn, user)
+    conn.commit(); conn.close()
     return jsonify(ok=True)
 
 @app.route("/api/bulk-check", methods=["POST"])
 def api_bulk_check():
     """Экзамен: массив {task_id, answer} -> результаты без промежуточного показа (сохраняет попытки с mode=exam)."""
     data = request.get_json(silent=True) or {}
-    user = (data.get("user") or "guest").strip()[:60] or "guest"
     items = data.get("items") or []
     conn = db()
+    user, auth_user = resolve_user_name(data, conn)
+    # дневной лимит: экзамен целиком должен помещаться в остаток бесплатных задач
+    if not check_daily_limit(conn, user, [it.get("task_id") for it in items], auth_user):
+        resp = limit_blocked_response(conn, user, auth_user)
+        conn.close()
+        return resp
     now = datetime.now(timezone.utc).isoformat()
-    conn.execute("INSERT OR IGNORE INTO users(name,created_at) VALUES(?,?)", (user, now))
+    get_or_create_user(conn, user)
     results = []
     for it in items:
         tid = it.get("task_id"); ua = it.get("answer","")
@@ -371,8 +753,11 @@ def api_bulk_check():
         conn.execute("""INSERT INTO attempts(user_name,task_id,section_id,exam_number,mode,user_answer,is_correct,used_hint,created_at)
                         VALUES(?,?,?,?,?,?,?,?,?)""",
                      (user, tid, task.get("section_id"), task.get("exam_number"), "exam", str(ua)[:200], 1 if correct else 0, 0, now))
-        results.append({"task_id": tid, "correct": correct, "correct_answer": task.get("answer"),
+        corr = task_correct_raw(task)
+        results.append({"task_id": tid, "correct": correct, "correct_answer": corr, "correct_options": corr,
+                        "task_type": task_type_of(task),
                         "solution": task.get("solution",""), "hint": task.get("hint",""), "unit": task.get("unit","")})
+    sync_free_counter(conn, user)
     conn.commit(); conn.close()
     return jsonify(results=results)
 

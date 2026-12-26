@@ -45,12 +45,19 @@ const {useState,useEffect,useMemo,useRef,useCallback} = React;
 /* ---------------- utils ---------------- */
 const api = async (path, opts={}) => {
   const r = await fetch(path, {headers:{'Content-Type':'application/json', ...(opts.headers||{})}, ...opts});
-  if(!r.ok){ const t = await r.text().catch(()=> ''); throw new Error(`HTTP ${r.status} ${t}`); }
+  if(!r.ok){
+    let data=null; try{ data = await r.json(); }catch(e){}
+    const msg = (data && (data.message||data.error)) ? (data.message||data.error) : `HTTP ${r.status}`;
+    const err = new Error(msg); err.status=r.status; err.data=data; throw err;
+  }
   return r.json();
 };
+const authHeaders = (token) => token ? {Authorization:`Bearer ${token}`} : {};
 const fmtTime = s => { s=Math.max(0,Math.floor(s)); const m=Math.floor(s/60), ss=s%60; return `${String(m).padStart(2,'0')}:${String(ss).padStart(2,'0')}`; };
 const DIFF_LABEL = {1:'Базовый',2:'Повышенный',3:'Высокий'};
-const TYPE_LABEL = {single:'Выбор ответа', multiple:'Несколько ответов', numeric:'Числовой ответ', short:'Краткий ответ'};
+const TYPE_LABEL = {single:'Выбор ответа', single_choice:'Выбор одного ответа', multiple:'Несколько ответов', multi_choice:'Несколько ответов', numeric:'Числовой ответ', short:'Краткий ответ'};
+/* канонический тип задачи (task_type в приоритете; легаси single/multiple тоже понимаем) */
+const taskTypeOf = (t) => { const v = String((t && (t.task_type||t.type))||'numeric'); return v==='single'?'single_choice':v==='multiple'?'multi_choice':v; };
 
 function useLocal(key, init){
   const [v,setV] = useState(()=>{ try{ const x=localStorage.getItem(key); return x!==null?JSON.parse(x):init; }catch(e){ return init; } });
@@ -70,19 +77,32 @@ function SectionBadge({task, sections}){
 function App(){
   const [dark,setDark] = useLocal('pt_theme', false);
   const [user,setUser] = useLocal('pt_user', 'guest');
-  const [view,setView] = useState('home'); // home | runner | stats | admin
+  const [token,setToken] = useLocal('pt_token', '');
+  const [me,setMe] = useState(null);
+  const [authOpen,setAuthOpen] = useState(false);
+  const [view,setView] = useState(()=> (typeof location!=='undefined' && location.pathname.startsWith('/pricing')) ? 'pricing' : 'home');
   const [sections,setSections] = useState([]);
   const [stats,setStats] = useState(null);
   const [loading,setLoading] = useState(true);
   const [toast,setToast] = useState('');
   const [runnerCfg,setRunnerCfg] = useState(null);
   const [runnerNonce,setRunnerNonce] = useState(0);
+  const [anonId] = useState(()=>{ try{ let a=localStorage.getItem('pt_anon'); if(!a){ a='anon-'+Math.random().toString(36).slice(2,12); localStorage.setItem('pt_anon',a);} return a; }catch(e){ return 'guest'; } });
+  /* ключ статистики/лимитов: аккаунт > заданное имя > анонимный id этого браузера */
+  const effKey = me?.name || (user && user!=='guest' ? user : anonId);
 
   useEffect(()=>{ document.documentElement.classList.toggle('dark', !!dark); },[dark]);
   useEffect(()=>{ loadAll(); },[]);
-  useEffect(()=>{ if(user) loadStats(); },[user, view]);
+  useEffect(()=>{ refreshMe(); },[token]);
+  useEffect(()=>{ if(effKey) loadStats(); },[effKey, view]);
+  useEffect(()=>{
+    const onPop = ()=> setView(location.pathname.startsWith('/pricing') ? 'pricing' : 'home');
+    window.addEventListener('popstate', onPop);
+    return ()=>window.removeEventListener('popstate', onPop);
+  },[]);
 
   const showToast = (m)=>{ setToast(m); setTimeout(()=>setToast(''), 3200); };
+  const go = (v)=>{ setView(v); try{ history.pushState({}, '', v==='pricing'?'/pricing':'/'); }catch(e){} window.scrollTo({top:0, behavior:'smooth'}); };
 
   async function loadAll(){
     setLoading(true);
@@ -93,8 +113,15 @@ function App(){
     setLoading(false);
   }
   async function loadStats(){
-    try{ const s = await api(`/api/stats?user=${encodeURIComponent(user||'guest')}`); setStats(s); }catch(e){}
+    try{ const s = await api(`/api/stats?user=${encodeURIComponent(effKey||'guest')}`, {headers: authHeaders(token)}); setStats(s); }catch(e){}
   }
+  async function refreshMe(){
+    if(!token){ setMe(null); return null; }
+    try{ const d = await api('/api/auth/me', {headers: authHeaders(token)}); setMe(d.user); return d.user; }
+    catch(e){ setMe(null); setToken(''); return null; }
+  }
+  const onAuthSuccess = (tok, usr)=>{ setToken(tok); setMe(usr); setUser(usr.name); setAuthOpen(false); showToast(`С возвращением, ${usr.name}!${usr.role==='admin'?' (вы администратор)':''}`); };
+  const logout = ()=>{ setToken(''); setMe(null); showToast('Вы вышли из аккаунта'); };
 
   const totalTasks = sections.reduce((a,s)=>a+(s.task_count||0),0);
 
@@ -106,32 +133,73 @@ function App(){
             <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white grid place-items-center text-lg shadow-soft">⚛</span>
             <span className="leading-tight text-left">Тренажёр<br className="sm:hidden"/> <span className="text-indigo-600 dark:text-indigo-400">по физике ЕГЭ</span></span>
           </button>
-          <nav className="ml-auto flex items-center gap-1 sm:gap-2 text-sm font-bold">
-            {[['home','Задания'],['stats','Статистика'],['admin','Админка']].map(([v,l])=>(
-              <button key={v} onClick={()=>setView(v)} className={`px-3 py-2 rounded-xl transition ${view===v||(v==='home'&&view==='runner')?'bg-indigo-600 text-white shadow-soft':'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'}`}>{l}</button>
+          <nav className="ml-auto flex items-center gap-1 sm:gap-2 text-xs sm:text-sm font-bold">
+            {[['home','Задания'],['stats','Статистика'],['pricing','👑 Тарифы'],['admin','Админка']].map(([v,l])=>(
+              <button key={v} onClick={()=>go(v)} className={`px-2.5 sm:px-3 py-2 rounded-xl transition ${view===v||(v==='home'&&view==='runner')?'bg-indigo-600 text-white shadow-soft':'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'}`}>{l}</button>
             ))}
+            {me ? (
+              <span className="flex items-center gap-1.5">
+                <span className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-extrabold ${me.is_premium?'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300':'bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300'}`} title={me.role==='admin'?'Администратор':me.is_premium?'Premium подписка':'Бесплатный аккаунт'}>{me.is_premium?'👑 ':''}{me.name}{me.role==='admin'?' · admin':''}</span>
+                <button onClick={logout} title="Выйти" className="px-2.5 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500">Выйти</button>
+              </span>
+            ) : (
+              <button onClick={()=>setAuthOpen(true)} className="px-3 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900 font-extrabold transition active:scale-95">Вход</button>
+            )}
             <button onClick={()=>setDark(!dark)} title="Тёмная / светлая тема" className="w-10 h-10 rounded-xl grid place-items-center hover:bg-slate-100 dark:hover:bg-slate-800 text-lg">{dark?'☀️':'🌙'}</button>
           </nav>
         </div>
       </header>
 
       <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
-        {view==='home' && <Home sections={sections} stats={stats} loading={loading} user={user} setUser={(u)=>{setUser(u);}} onStart={(q)=>{ setView('runner'); }} runnerProps={{user, sections, showToast, goStats:()=>setView('stats')}} startRunner={(cfg)=>{ setRunnerCfg(cfg); setRunnerNonce(Date.now()); setView('runner'); }} />}
-        {view==='runner' && <Runner key={runnerNonce} cfg={runnerCfg||{}} user={user} sections={sections} showToast={showToast} onExit={()=>setView('home')} onRestart={()=>setRunnerNonce(Date.now())} onStats={()=>{loadStats(); setView('stats');}} />}
-        {view==='stats' && <StatsView stats={stats} user={user} setUser={setUser} reload={loadStats} showToast={showToast} goHome={()=>setView('home')} />}
-        {view==='admin' && <AdminView sections={sections} showToast={showToast} />}
+        {view==='home' && <Home sections={sections} stats={stats} loading={loading} user={effKey} displayName={me?me.name:(user&&user!=='guest'?user:'Гость')} me={me} setUser={(u)=>{setUser(u);}} onOpenAuth={()=>setAuthOpen(true)} onPricing={()=>go('pricing')} startRunner={(cfg)=>{ setRunnerCfg(cfg); setRunnerNonce(Date.now()); setView('runner'); }} />}
+        {view==='runner' && <Runner key={runnerNonce} cfg={runnerCfg||{}} user={effKey} token={token} me={me} sections={sections} showToast={showToast} onExit={()=>go('home')} onRestart={()=>setRunnerNonce(Date.now())} onStats={()=>{loadStats(); setView('stats');}} onPremium={()=>go('pricing')} />}
+        {view==='stats' && <StatsView stats={stats} user={effKey} setUser={setUser} token={token} reload={loadStats} showToast={showToast} goHome={()=>go('home')} onPricing={()=>go('pricing')} />}
+        {view==='pricing' && <PricingView me={me} token={token} showToast={showToast} onOpenAuth={()=>setAuthOpen(true)} onActivated={()=>{refreshMe(); loadStats();}} goHome={()=>go('home')} />}
+        {view==='admin' && <AdminView sections={sections} showToast={showToast} me={me} authToken={token} onOpenAuth={()=>setAuthOpen(true)} />}
       </main>
 
       <footer className="border-t border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-500 dark:text-slate-400 px-4">
-        Тренажёр по физике ЕГЭ · {totalTasks||'180+'} задач с решениями · номера заданий 1–30 · режимы «Тренировка» и «Экзамен» · прогресс сохраняется автоматически
+        Тренажёр по физике ЕГЭ · {totalTasks||'180+'} задач с решениями · номера заданий 1–30 · режимы «Тренировка» и «Экзамен»{me?.is_premium?' · у вас Premium 👑':' · бесплатно 10 задач в день'} · прогресс сохраняется автоматически
       </footer>
+      {authOpen && <AuthModal onClose={()=>setAuthOpen(false)} onSuccess={onAuthSuccess} showToast={showToast} />}
       {toast && <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-5 py-3 rounded-2xl shadow-2xl text-sm font-bold pop-in max-w-[92vw] text-center">{toast}</div>}
     </div>
   );
 }
 
+/* ---------------- лимит / paywall ---------------- */
+function DailyLimitBar({limits, onPricing}){
+  if(!limits) return null;
+  if(limits.unlimited) return <p className="text-sm font-extrabold text-amber-600 dark:text-amber-400 mt-3">{limits.role==='admin'?'∞ Без ограничений (администратор)':'👑 Premium: без дневного лимита'}</p>;
+  const pct = Math.min(100, Math.round(100*(limits.used_today||0)/(limits.limit||10)));
+  return (
+    <div className="mt-3.5">
+      <div className="flex justify-between text-xs font-extrabold"><span className="text-slate-500 dark:text-slate-400">Сегодня бесплатно</span><span>{limits.used_today} из {limits.limit} задач</span></div>
+      <div className="h-2.5 bg-slate-100 dark:bg-slate-800 rounded-full mt-1.5 overflow-hidden"><div className={`h-full rounded-full transition-all duration-500 ${pct>=100?'bg-rose-500':pct>=70?'bg-amber-500':'bg-gradient-to-r from-indigo-500 to-violet-500'}`} style={{width:pct+'%'}}/></div>
+      {(limits.remaining??10)<=0
+        ? <button onClick={onPricing} className="mt-2.5 text-xs font-extrabold text-rose-600 dark:text-rose-400 hover:underline">Лимит исчерпан — оформить подписку 👑</button>
+        : <button onClick={onPricing} className="mt-2.5 text-xs font-extrabold text-indigo-600 dark:text-indigo-400 hover:underline">Без лимита с Premium 👑</button>}
+    </div>
+  );
+}
+
+function Paywall({used, limit, onPricing, onExit}){
+  return (
+    <div className="max-w-lg mx-auto bg-white dark:bg-slate-900 border-2 border-amber-300 dark:border-amber-800 rounded-[28px] p-8 text-center mt-8 fade-up shadow-soft">
+      <div className="text-6xl">👑</div>
+      <h2 className="font-display font-black text-2xl mt-3">Оформите подписку</h2>
+      <p className="text-slate-500 dark:text-slate-400 font-semibold mt-2">Бесплатный лимит исчерпан: сегодня решено {used??limit} из {limit||10} задач. С Premium лимита нет — решайте сколько угодно, в обоих режимах.</p>
+      <div className="flex flex-col sm:flex-row justify-center gap-3 mt-6">
+        <button onClick={onPricing} className="bg-gradient-to-r from-amber-500 to-orange-500 text-white font-display font-bold px-6 py-3.5 rounded-2xl shadow-lg hover:scale-[1.03] active:scale-95 transition">👑 Тарифы и оплата</button>
+        <button onClick={onExit} className="bg-slate-100 dark:bg-slate-800 font-extrabold px-6 py-3.5 rounded-2xl active:scale-95 transition">← На главную</button>
+      </div>
+      <p className="text-xs text-slate-400 font-semibold mt-4">Лимит обновляется каждый день в полночь (UTC).</p>
+    </div>
+  );
+}
+
 /* ---------------- Home ---------------- */
-function Home({sections, stats, loading, user, setUser, startRunner}){
+function Home({sections, stats, loading, user, displayName, me, setUser, onOpenAuth, onPricing, startRunner}){
   const [sectionId,setSectionId] = useState(null);
   const [examNumber,setExamNumber] = useState(null);
   const [difficulty,setDifficulty] = useState(0);
@@ -139,7 +207,7 @@ function Home({sections, stats, loading, user, setUser, startRunner}){
   const [count,setCount] = useState(10);
   const [shuffle,setShuffle] = useState(true);
   const [avail,setAvail] = useState(0);
-  const [profileDraft,setProfileDraft] = useState(user||'guest');
+  const [profileDraft,setProfileDraft] = useState((displayName && displayName!=='Гость') ? displayName : '');
 
   const query = useMemo(()=>{
     const p = new URLSearchParams();
@@ -168,7 +236,7 @@ function Home({sections, stats, loading, user, setUser, startRunner}){
         <div className="relative max-w-2xl">
           <p className="font-display text-[11px] sm:text-xs tracking-[0.25em] uppercase opacity-80">ЕГЭ · Физика · 1–30 задания</p>
           <h1 className="font-display font-black text-3xl sm:text-5xl leading-tight mt-3">Решай. Проверяй.<br/>Сдавай на максимум.</h1>
-          <p className="mt-4 text-white/85 font-medium sm:text-lg">180 задач с пошаговыми решениями и подсказками: от кинематики до астрофизики. Мгновенная проверка в тренировке — честный режим экзамена с таймером.</p>
+          <p className="mt-4 text-white/85 font-medium sm:text-lg">190+ задач с пошаговыми решениями и подсказками: от кинематики до астрофизики. Мгновенная проверка в тренировке — честный режим экзамена с таймером.</p>
           <div className="mt-6 flex flex-wrap gap-3">
             <button onClick={()=>quickStart('training')} className="bg-white text-indigo-700 font-extrabold px-6 py-3.5 rounded-2xl shadow-xl hover:scale-[1.03] active:scale-95 transition">▶ Тренировка сейчас</button>
             <button onClick={()=>quickStart('exam')} className="bg-white/15 border border-white/40 backdrop-blur font-extrabold px-6 py-3.5 rounded-2xl hover:bg-white/25 active:scale-95 transition">⏱ Экзамен · 10 задач</button>
@@ -185,12 +253,23 @@ function Home({sections, stats, loading, user, setUser, startRunner}){
       {/* PROFILE + MODE */}
       <section className="grid md:grid-cols-5 gap-4 fade-up" style={{animationDelay:'.05s'}}>
         <div className="md:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 shadow-sm">
-          <label className="text-xs font-extrabold uppercase tracking-wider text-slate-400">Ваш профиль (для статистики)</label>
-          <div className="flex gap-2 mt-2.5">
-            <input value={profileDraft} onChange={e=>setProfileDraft(e.target.value)} onKeyDown={e=>{if(e.key==='Enter') setUser(profileDraft.trim()||'guest');}} placeholder="Например: anna" className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 font-bold outline-none focus:ring-2 ring-indigo-500"/>
-            <button onClick={()=>setUser(profileDraft.trim()||'guest')} className="bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold px-4 rounded-xl active:scale-95 transition">OK</button>
-          </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-2.5 font-medium">Прогресс «{user}» хранится на сервере и дублируется в браузере. Смените имя — статистика будет отдельной.</p>
+          {me ? (
+            <React.Fragment>
+              <label className="text-xs font-extrabold uppercase tracking-wider text-slate-400">Ваш аккаунт</label>
+              <div className="font-display font-bold text-lg mt-2">{me.is_premium?'👑 ':''}{me.name} <span className="text-xs font-sans font-extrabold bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 px-2 py-1 rounded-full align-middle">{me.role==='admin'?'администратор':me.is_premium?'Premium':'student'}</span></div>
+              <DailyLimitBar limits={stats?.limits} onPricing={onPricing}/>
+            </React.Fragment>
+          ) : (
+            <React.Fragment>
+              <label className="text-xs font-extrabold uppercase tracking-wider text-slate-400">Профиль и дневной лимит</label>
+              <div className="flex gap-2 mt-2.5">
+                <input value={profileDraft} onChange={e=>setProfileDraft(e.target.value)} onKeyDown={e=>{if(e.key==='Enter') setUser(profileDraft.trim()||'guest');}} placeholder="Например: anna" className="flex-1 min-w-0 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 font-bold outline-none focus:ring-2 ring-indigo-500"/>
+                <button onClick={()=>setUser(profileDraft.trim()||'guest')} className="bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold px-4 rounded-xl active:scale-95 transition">OK</button>
+              </div>
+              <DailyLimitBar limits={stats?.limits} onPricing={onPricing}/>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-3 font-medium">Сейчас вы гость «{displayName}». <button onClick={onOpenAuth} className="text-indigo-600 dark:text-indigo-400 font-extrabold hover:underline">Зарегистрируйтесь</button> — прогресс и Premium привяжутся к аккаунту.</p>
+            </React.Fragment>
+          )}
         </div>
         <div className="md:col-span-3 grid sm:grid-cols-2 gap-4">
           <button onClick={()=>setMode('training')} className={`text-left rounded-3xl p-5 border-2 transition active:scale-[.98] ${mode==='training'?'border-indigo-500 bg-indigo-50 dark:bg-indigo-950/60 shadow-soft':'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-indigo-300'}`}>
@@ -269,7 +348,7 @@ function Home({sections, stats, loading, user, setUser, startRunner}){
 }
 
 /* ---------------- Runner ---------------- */
-function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
+function Runner({cfg, user, token, me, sections, showToast, onExit, onStats, onRestart, onPremium}){
   const [queue,setQueue] = useState(null);
   const [idx,setIdx] = useState(0);
   const [answers,setAnswers] = useState({});       // taskId -> answer string/value
@@ -280,6 +359,7 @@ function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
   const [timeLeft,setTimeLeft] = useState(null);
   const [busy,setBusy] = useState(false);
   const [loadErr,setLoadErr] = useState('');
+  const [paywall,setPaywall] = useState(null); // {used, limit} когда бесплатный лимит исчерпан
 
   const isExam = cfg.mode==='exam';
   const task = queue ? queue[idx] : null;
@@ -295,6 +375,16 @@ function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
 
   async function loadQueue(){
     try{
+      // дневной лимит: сначала узнаём остаток бесплатных задач
+      let remaining = null;
+      try{
+        const lim = await api(`/api/limits?user=${encodeURIComponent(user||'guest')}`, {headers: authHeaders(token)});
+        const L = lim.limits || {};
+        if(!L.unlimited){
+          remaining = (L.remaining!==null && L.remaining!==undefined) ? L.remaining : Math.max(0,(L.limit||10)-(L.used_today||0));
+          if(remaining<=0){ setPaywall({used:L.used_today||0, limit:L.limit||10}); setQueue([]); return; }
+        }
+      }catch(e){ /* лимиты недоступны — не блокируем, сервер всё равно проверит */ }
       const p = new URLSearchParams();
       if(cfg.sectionId) p.set('section_id', cfg.sectionId);
       if(cfg.examNumber) p.set('exam_number', cfg.examNumber);
@@ -303,15 +393,17 @@ function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
       p.set('limit', 500);
       const all = await api(`/api/tasks?${p.toString()}`);
       if(!all.length){ setLoadErr('По выбранным фильтрам задачи не найдены. Смягчите фильтры на главной.'); setQueue([]); return; }
-      const n = cfg.count ? Math.min(cfg.count, all.length) : all.length;
+      let n = cfg.count ? Math.min(cfg.count, all.length) : all.length;
+      if(remaining!==null && n>remaining){ n = remaining; showToast(`Бесплатный лимит: сегодня доступно ещё ${remaining} задач`); }
       setQueue(all.slice(0,n));
     }catch(e){ setLoadErr('Не удалось загрузить задачи: '+e.message); setQueue([]); }
   }
 
   const getAnswer = (t)=>{
     const a = answers[t.id];
-    if(t.type==='single') return a!==undefined?String(a):'';
-    if(t.type==='multiple') return Array.isArray(a)? a.slice().sort((x,y)=>x-y).join(',') : '';
+    const tt = taskTypeOf(t);
+    if(tt==='single_choice') return a!==undefined?String(a):'';
+    if(tt==='multi_choice') return Array.isArray(a)? a.slice().sort((x,y)=>x-y).join(',') : '';
     return a!==undefined?String(a):'';
   };
 
@@ -321,9 +413,12 @@ function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
     if(!ans){ showToast('Введите ответ, прежде чем проверять'); return; }
     setBusy(true);
     try{
-      const r = await api('/api/check', {method:'POST', body: JSON.stringify({task_id:task.id, answer:ans, user:user||'guest', mode:'training', used_hint: !!hintUsed[task.id]})});
+      const r = await api('/api/check', {method:'POST', headers: authHeaders(token), body: JSON.stringify({task_id:task.id, answer:ans, user:user||'guest', mode:'training', used_hint: !!hintUsed[task.id]})});
       setChecked(prev=>({...prev, [task.id]: r}));
-    }catch(e){ showToast(e.message); }
+    }catch(e){
+      if(e.status===402){ setPaywall({used:(e.data&&e.data.used_today)||10, limit:(e.data&&e.data.limit)||10}); }
+      else showToast(e.message);
+    }
     setBusy(false);
   }
 
@@ -333,14 +428,18 @@ function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
     setBusy(true);
     try{
       const items = queue.map(t=>({task_id:t.id, answer:getAnswer(t)}));
-      const r = await api('/api/bulk-check', {method:'POST', body: JSON.stringify({user:user||'guest', items})});
+      const r = await api('/api/bulk-check', {method:'POST', headers: authHeaders(token), body: JSON.stringify({user:user||'guest', items})});
       setExamResults(r.results);
       showToast(auto?'Время вышло — экзамен завершён автоматически':'Экзамен завершён!');
-    }catch(e){ showToast(e.message); }
+    }catch(e){
+      if(e.status===402){ setPaywall({used:(e.data&&e.data.used_today)||10, limit:(e.data&&e.data.limit)||10}); }
+      else showToast(e.message);
+    }
     setBusy(false);
   }
 
   if(queue===null) return <div className="py-24 text-center font-display font-bold text-slate-400">Загружаем задачи… ⚛</div>;
+  if(paywall) return <Paywall used={paywall.used} limit={paywall.limit} onPricing={onPremium} onExit={onExit}/>;
   if(loadErr || !queue.length) return (
     <div className="max-w-lg mx-auto text-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 mt-10">
       <div className="text-5xl">🧪</div><h2 className="font-display font-bold text-xl mt-3">Нет задач</h2><p className="text-slate-500 font-medium mt-2">{loadErr}</p>
@@ -420,7 +519,7 @@ function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
 
         {/* answer area */}
         <div className="mt-6">
-          {task.type==='single' && task.options && (
+          {taskTypeOf(task)==='single_choice' && task.options && (
             <div className="space-y-2.5">
               {task.options.map((opt,i)=>{
                 const val = String(i+1); const sel = String(answers[task.id])===val;
@@ -437,7 +536,7 @@ function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
             </div>
           )}
 
-          {task.type==='multiple' && task.options && (
+          {taskTypeOf(task)==='multi_choice' && task.options && (
             <div className="space-y-2.5">
               <p className="text-xs font-extrabold uppercase tracking-wide text-indigo-600 dark:text-indigo-400">Выберите все верные варианты</p>
               {task.options.map((opt,i)=>{
@@ -455,17 +554,17 @@ function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
             </div>
           )}
 
-          {(task.type==='numeric'||task.type==='short') && (
+          {(taskTypeOf(task)==='numeric'||taskTypeOf(task)==='short') && (
             <div>
-              <label className="text-xs font-extrabold uppercase tracking-wide text-slate-400">{task.type==='numeric'?'Ваш числовой ответ':'Краткий ответ'}</label>
+              <label className="text-xs font-extrabold uppercase tracking-wide text-slate-400">{taskTypeOf(task)==='numeric'?'Ваш числовой ответ':'Краткий ответ'}</label>
               <div className="flex gap-2 mt-2">
                 <input value={answers[task.id]||''} disabled={!!result} onChange={e=>setAnswers(p=>({...p,[task.id]:e.target.value}))}
                   onKeyDown={e=>{ if(e.key==='Enter' && !isExam) checkTraining(); }}
-                  placeholder={task.type==='numeric'?'Например: 12 или 2,5':'Введите ответ'} inputMode={task.type==='numeric'?'decimal':'text'} autoFocus
+                  placeholder={taskTypeOf(task)==='numeric'?'Например: 12 или 2,5':'Введите ответ'} inputMode={taskTypeOf(task)==='numeric'?'decimal':'text'} autoFocus
                   className="flex-1 min-w-0 text-lg font-extrabold bg-slate-50 dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3.5 outline-none focus:border-indigo-500 focus:ring-4 ring-indigo-100 dark:ring-indigo-950 disabled:opacity-60"/>
                 {task.unit && <span className="self-center font-extrabold text-slate-400 bg-slate-100 dark:bg-slate-800 px-3 py-2.5 rounded-xl text-sm">{task.unit}</span>}
               </div>
-              {task.type==='numeric' && <p className="text-xs text-slate-400 font-semibold mt-2">Можно писать «5 м/с», «2,5» или «2.5» — единицы и запятая учитываются, погрешность до {(task.tolerance*100).toFixed(0)}%.</p>}
+              {taskTypeOf(task)==='numeric' && <p className="text-xs text-slate-400 font-semibold mt-2">Можно писать «5 м/с», «2,5» или «2.5» — единицы и запятая учитываются, погрешность до {(task.tolerance*100).toFixed(0)}%.</p>}
             </div>
           )}
         </div>
@@ -485,7 +584,7 @@ function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
         {result && (
           <div className={`mt-5 rounded-3xl p-5 border-2 pop-in ${result.correct?'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800':'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800'}`}>
             <div className="font-display font-bold text-lg">{result.correct?'🎉 Верно!':'❌ Неверно'}</div>
-            <p className="font-semibold mt-1 text-sm sm:text-base">Правильный ответ: <b className="text-indigo-700 dark:text-indigo-300">{displayCorrect(task,result)}</b>{!result.correct && task.type==='numeric' && task.unit?` (${task.unit})`:''}</p>
+            <p className="font-semibold mt-1 text-sm sm:text-base">Правильный ответ: <b className="text-indigo-700 dark:text-indigo-300">{displayCorrect(task,result)}</b>{!result.correct && taskTypeOf(task)==='numeric' && task.unit?` (${task.unit})`:''}</p>
             {result.solution && <div className="mt-3 bg-white/70 dark:bg-slate-900/70 rounded-2xl p-4 text-sm sm:text-[15px] font-medium whitespace-pre-line leading-relaxed"><b className="text-indigo-600 dark:text-indigo-400">Решение:</b>{'\n'}{result.solution}</div>}
           </div>
         )}
@@ -508,28 +607,31 @@ function Runner({cfg, user, sections, showToast, onExit, onStats, onRestart}){
 }
 
 function displayCorrect(task, res){
-  const raw = (res && res.correct_answer!==undefined) ? String(res.correct_answer) : String(task.answer||'');
-  if(task.type==='single' && task.options){
+  const raw = res && res.correct_options!==undefined ? String(res.correct_options)
+    : (res && res.correct_answer!==undefined) ? String(res.correct_answer)
+    : String(task.correct_options!==undefined ? task.correct_options : (task.answer||''));
+  const tt = taskTypeOf(task);
+  if(tt==='single_choice' && task.options){
     const i = parseInt(raw,10)-1;
     if(i>=0 && task.options[i]!==undefined) return `${raw}. ${task.options[i]}`;
     return raw;
   }
-  if(task.type==='multiple' && task.options){
+  if(tt==='multi_choice' && task.options){
     const idxs = raw.split(',').map(s=>parseInt(s.trim(),10)).filter(n=>!isNaN(n));
     if(idxs.length) return idxs.map(n=>`${n}. ${task.options[n-1]||''}`).join('  ·  ');
     return raw;
   }
-  if(task.type==='numeric') return raw.replace('.',',');
+  if(tt==='numeric') return raw.replace('.',',');
   return raw;
 }
 
 /* ---------------- Stats ---------------- */
-function StatsView({stats, user, setUser, reload, showToast, goHome}){
+function StatsView({stats, user, setUser, token, reload, showToast, goHome, onPricing}){
   const [nameDraft,setNameDraft] = useState(user||'guest');
   useEffect(()=>setNameDraft(user||'guest'),[user]);
   const reset = async ()=>{
     if(!window.confirm(`Сбросить всю статистику пользователя «${user}»?`)) return;
-    try{ await api('/api/reset-stats',{method:'POST', body:JSON.stringify({user})}); showToast('Статистика сброшена'); reload(); }catch(e){ showToast(e.message); }
+    try{ await api('/api/reset-stats',{method:'POST', headers: authHeaders(token), body:JSON.stringify({user})}); showToast('Статистика сброшена'); reload(); }catch(e){ showToast(e.message); }
   };
   if(!stats) return <div className="py-20 text-center font-display font-bold text-slate-400">Загружаем статистику…</div>;
   const cards = [
@@ -541,7 +643,7 @@ function StatsView({stats, user, setUser, reload, showToast, goHome}){
   return (
     <div className="space-y-6 fade-up">
       <div className="flex flex-wrap items-end justify-between gap-3">
-        <div><h1 className="font-display font-black text-2xl sm:text-3xl">Статистика</h1><p className="text-slate-500 dark:text-slate-400 font-semibold mt-1">Профиль: <b className="text-indigo-600 dark:text-indigo-400">{user}</b></p></div>
+        <div><h1 className="font-display font-black text-2xl sm:text-3xl">Статистика</h1><p className="text-slate-500 dark:text-slate-400 font-semibold mt-1">Профиль: <b className="text-indigo-600 dark:text-indigo-400">{user}</b>{stats.limits && (stats.limits.unlimited ? <span className="text-amber-600 dark:text-amber-400 font-extrabold"> · 👑 без лимита</span> : <span> · сегодня бесплатно {stats.limits.used_today} из {stats.limits.limit} <button onClick={onPricing} className="text-indigo-600 dark:text-indigo-400 font-extrabold hover:underline">· Premium</button></span>)}</p></div>
         <div className="flex gap-2">
           <input value={nameDraft} onChange={e=>setNameDraft(e.target.value)} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2.5 font-bold outline-none focus:ring-2 ring-indigo-500 w-40"/>
           <button onClick={()=>setUser(nameDraft.trim()||'guest')} className="bg-indigo-600 text-white font-extrabold px-4 rounded-xl active:scale-95 transition">Сменить</button>
@@ -593,15 +695,158 @@ function StatsView({stats, user, setUser, reload, showToast, goHome}){
   );
 }
 
+/* ---------------- Auth ---------------- */
+function AuthModal({onClose, onSuccess, showToast}){
+  const [mode,setMode] = useState('login'); // login | register
+  const [name,setName] = useState('');
+  const [password,setPassword] = useState('');
+  const [err,setErr] = useState('');
+  const [busy,setBusy] = useState(false);
+  const submit = async (e)=>{
+    e.preventDefault(); setErr(''); setBusy(true);
+    try{
+      const path = mode==='login' ? '/api/auth/login' : '/api/auth/register';
+      const d = await api(path, {method:'POST', body: JSON.stringify({name:name.trim(), password})});
+      onSuccess(d.token, d.user);
+      if(mode==='register') showToast(d.user.role==='admin' ? 'Аккаунт создан! Вы первый пользователь — вам выдана роль администратора.' : 'Аккаунт создан!');
+    }catch(ex){ setErr(ex.message); }
+    setBusy(false);
+  };
+  const inp = "w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3.5 font-bold outline-none focus:ring-2 ring-indigo-500 mt-1.5";
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm grid place-items-center px-4" onClick={onClose}>
+      <div className="pop-in w-full max-w-md bg-white dark:bg-slate-900 rounded-[28px] p-6 sm:p-8 shadow-2xl" onClick={e=>e.stopPropagation()}>
+        <div className="flex items-start justify-between">
+          <div><h2 className="font-display font-black text-2xl">{mode==='login'?'С возвращением':'Создать аккаунт'}</h2><p className="text-sm text-slate-500 dark:text-slate-400 font-semibold mt-1">{mode==='login'?'Войдите, чтобы продолжить с того же места.':'Статистика, лимиты и Premium привяжутся к аккаунту.'}</p></div>
+          <button onClick={onClose} className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 font-extrabold shrink-0 active:scale-90 transition">✕</button>
+        </div>
+        <div className="grid grid-cols-2 gap-2 bg-slate-100 dark:bg-slate-800 rounded-2xl p-1.5 mt-5 text-sm font-extrabold text-center">
+          {[['login','Вход'],['register','Регистрация']].map(([m,l])=>(
+            <button key={m} type="button" onClick={()=>{setMode(m); setErr('');}} className={`py-2.5 rounded-xl transition ${mode===m?'bg-white dark:bg-slate-900 shadow text-indigo-700 dark:text-indigo-300':'text-slate-500'}`}>{l}</button>
+          ))}
+        </div>
+        <form onSubmit={submit} className="mt-4 space-y-3">
+          <label className="block"><span className="text-xs font-extrabold uppercase tracking-wide text-slate-400">Имя пользователя</span><input value={name} onChange={e=>setName(e.target.value)} required minLength={2} placeholder="Например: anna" className={inp} autoFocus/></label>
+          <label className="block"><span className="text-xs font-extrabold uppercase tracking-wide text-slate-400">Пароль</span><input type="password" value={password} onChange={e=>setPassword(e.target.value)} required minLength={4} placeholder="Минимум 4 символа" className={inp}/></label>
+          {err && <div className="bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 text-sm font-bold rounded-2xl px-4 py-3 fade-up">{err}</div>}
+          <button disabled={busy} className="w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft hover:scale-[1.01] active:scale-95 transition disabled:opacity-50">{busy?'Проверяем…':(mode==='login'?'Войти':'Зарегистрироваться')}</button>
+        </form>
+        <p className="text-xs text-slate-400 font-semibold mt-4 text-center">Первый зарегистрированный пользователь становится администратором и может вручную включать Premium другим аккаунтам в админке.</p>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- Pricing ---------------- */
+function PricingView({me, token, showToast, onOpenAuth, onActivated, goHome}){
+  const [plan,setPlan] = useState(null);       // выбранный платный тариф
+  const [stage,setStage] = useState('pay');    // pay | stub | done
+  const [card,setCard] = useState({num:'', exp:'', cvc:''});
+  const plans = [
+    {id:'month', name:'Premium · месяц', price:'299 ₽', period:'30 дней', badge:'Популярный', feats:['Без лимита: любое число задач в день','Режим экзамена без ограничений','Вся статистика и история','Новые задачи по мере добавления']},
+    {id:'year', name:'Premium · год', price:'1 990 ₽', period:'12 месяцев', badge:'Выгоднее на 45%', feats:['Всё из тарифа «месяц»','Цена — всего 166 ₽ в месяц','Цена зафиксирована на весь год','Приоритетная поддержка в чате (демо)']},
+  ];
+  const openPay = (p)=>{ setPlan(p); setStage('pay'); setCard({num:'', exp:'', cvc:''}); };
+  const payStub = (e)=>{ e.preventDefault(); setStage('stub'); };
+  const demoActivate = async ()=>{
+    try{
+      await api('/api/premium/demo-activate', {method:'POST', headers: authHeaders(token), body: JSON.stringify({plan: plan && plan.id})});
+      setStage('done'); onActivated && onActivated();
+      showToast('👑 Premium активирован (демо-доступ включён)');
+    }catch(ex){ showToast(ex.message); }
+  };
+  const inp = "w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-3 font-bold outline-none focus:ring-2 ring-amber-500 mt-1";
+  return (
+    <div className="space-y-8 fade-up">
+      <div className="text-center max-w-2xl mx-auto">
+        <p className="text-xs font-display tracking-[0.25em] uppercase text-amber-600 dark:text-amber-400 font-bold">/pricing</p>
+        <h1 className="font-display font-black text-3xl sm:text-4xl mt-2">Тарифы</h1>
+        <p className="text-slate-500 dark:text-slate-400 font-semibold mt-3">Бесплатно — 10 задач в каждый день. С Premium лимита нет вообще: ни в тренировке, ни в экзамене. Оплата пока работает в демо-режиме (платёжный шлюз ещё не подключён).</p>
+        {me && me.is_premium && <p className="inline-block mt-4 bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 font-extrabold text-sm px-4 py-2 rounded-full">👑 У аккаунта «{me.name}» уже активен Premium</p>}
+      </div>
+
+      <div className="grid md:grid-cols-3 gap-4 items-stretch max-w-5xl mx-auto">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[28px] p-6 flex flex-col">
+          <div className="font-display font-bold">Бесплатный</div>
+          <div className="font-display font-black text-4xl mt-3">0 ₽</div>
+          <ul className="text-sm font-semibold text-slate-500 dark:text-slate-400 space-y-2.5 mt-5 flex-1">
+            <li>✓ 10 задач в день</li><li>✓ Все 6 разделов и номера 1–30</li><li>✓ Тренировка с подсказками</li><li>✓ Экзамен с таймером</li><li>✓ Статистика и история</li>
+          </ul>
+          <button onClick={goHome} className="mt-6 w-full bg-slate-100 dark:bg-slate-800 font-extrabold py-3.5 rounded-2xl active:scale-95 transition">{me && !me.is_premium ? 'Ваш текущий план' : 'Начать бесплатно'}</button>
+        </div>
+        {plans.map(p=>(
+          <div key={p.id} className="relative bg-white dark:bg-slate-900 border-2 border-amber-400 dark:border-amber-600 rounded-[28px] p-6 flex flex-col shadow-soft">
+            <span className="absolute -top-3 left-6 bg-gradient-to-r from-amber-500 to-orange-500 text-white text-[11px] font-extrabold px-3 py-1 rounded-full">{p.badge}</span>
+            <div className="font-display font-bold">👑 {p.name}</div>
+            <div className="font-display font-black text-4xl mt-3">{p.price}<span className="text-base font-sans font-bold text-slate-400"> / {p.period}</span></div>
+            <ul className="text-sm font-semibold text-slate-600 dark:text-slate-300 space-y-2.5 mt-5 flex-1">
+              {p.feats.map(f=><li key={f}>✓ {f}</li>)}
+            </ul>
+            <button onClick={()=>openPay(p)} className="mt-6 w-full bg-gradient-to-r from-amber-500 to-orange-500 text-white font-display font-bold py-3.5 rounded-2xl shadow-lg hover:scale-[1.02] active:scale-95 transition">Оплатить {p.price}</button>
+            <p className="text-[11px] text-slate-400 font-semibold text-center mt-2.5">Демо: реальное списание не производится</p>
+          </div>
+        ))}
+      </div>
+      <p className="text-center text-sm text-slate-400 font-semibold">Администратор может вручную включить Premium аккаунту в разделе «Админка» → «Пользователи».</p>
+
+      {plan && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm grid place-items-center px-4" onClick={()=>setPlan(null)}>
+          <div className="pop-in w-full max-w-md bg-white dark:bg-slate-900 rounded-[28px] p-6 sm:p-8 shadow-2xl" onClick={e=>e.stopPropagation()}>
+            <div className="flex items-start justify-between gap-3">
+              <div><h2 className="font-display font-black text-xl">👑 {plan.name} — {plan.price}</h2><p className="text-sm text-slate-500 dark:text-slate-400 font-semibold mt-1">{stage==='pay'?'Оплата картой (демо-форма)':stage==='stub'?'Платёж — заглушка':'Готово!'}</p></div>
+              <button onClick={()=>setPlan(null)} className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 font-extrabold shrink-0 active:scale-90 transition">✕</button>
+            </div>
+            {!me ? (
+              <div className="mt-5 bg-indigo-50 dark:bg-indigo-950/50 rounded-2xl p-4 text-sm font-semibold fade-up">Чтобы оформить подписку, сначала <b>войдите или зарегистрируйтесь</b>: Premium привязывается к аккаунту.</div>
+            ) : stage==='pay' ? (
+              <form onSubmit={payStub} className="mt-5 space-y-3 fade-up">
+                <label className="block"><span className="text-xs font-extrabold uppercase tracking-wide text-slate-400">Номер карты</span><input value={card.num} onChange={e=>setCard({...card,num:e.target.value})} required placeholder="4242 4242 4242 4242" inputMode="numeric" className={inp}/></label>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="block"><span className="text-xs font-extrabold uppercase tracking-wide text-slate-400">Срок</span><input value={card.exp} onChange={e=>setCard({...card,exp:e.target.value})} required placeholder="12/28" className={inp}/></label>
+                  <label className="block"><span className="text-xs font-extrabold uppercase tracking-wide text-slate-400">CVC</span><input value={card.cvc} onChange={e=>setCard({...card,cvc:e.target.value})} required placeholder="123" inputMode="numeric" className={inp}/></label>
+                </div>
+                <p className="text-xs text-slate-400 font-semibold">Это демонстрационная форма: данные никуда не отправляются и не сохраняются.</p>
+                <button className="w-full bg-gradient-to-r from-amber-500 to-orange-500 text-white font-display font-bold py-3.5 rounded-2xl shadow-lg hover:scale-[1.01] active:scale-95 transition">Оплатить {plan.price}</button>
+              </form>
+            ) : stage==='stub' ? (
+              <div className="mt-5 fade-up">
+                <div className="bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 rounded-2xl p-4 text-sm font-semibold">🧪 Платёжный шлюз ещё не подключён — это модалка-заглушка, списание не произошло. Для проверки интерфейса можно включить <b>демо-доступ</b> на аккаунт «{me.name}» (в реальном проде здесь будет переход на платёжную страницу банка).</div>
+                <button onClick={demoActivate} className="mt-4 w-full bg-gradient-to-r from-amber-500 to-orange-500 text-white font-display font-bold py-3.5 rounded-2xl shadow-lg active:scale-95 transition">Включить демо-доступ 👑</button>
+                <button onClick={()=>setPlan(null)} className="mt-2 w-full text-sm font-extrabold text-slate-400 hover:text-slate-600 py-2">Отмена</button>
+              </div>
+            ) : (
+              <div className="mt-5 text-center fade-up">
+                <div className="text-6xl">👑</div>
+                <p className="font-display font-bold text-xl mt-3">Premium активирован!</p>
+                <p className="text-sm text-slate-500 dark:text-slate-400 font-semibold mt-2">Дневной лимит снят для аккаунта «{me.name}». Приятной подготовки к ЕГЭ!</p>
+                <button onClick={()=>{setPlan(null); goHome();}} className="mt-5 w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft active:scale-95 transition">К заданиям →</button>
+              </div>
+            )}
+            {!me && <button onClick={()=>{setPlan(null); onOpenAuth();}} className="mt-4 w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft active:scale-95 transition">Войти / зарегистрироваться</button>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ---------------- Admin ---------------- */
-function AdminView({sections, showToast}){
+function AdminView({sections, showToast, me, authToken, onOpenAuth}){
   const [form,setForm] = useState({section_id:'', exam_number:1, type:'numeric', difficulty:1, topic:'', question:'', optionsText:'', answer:'', unit:'', solution:'', hint:'', tolerance:'0.02'});
   const [token,setToken] = useState(()=>{ try{return localStorage.getItem('pt_admin_token')||'';}catch(e){return '';} });
   const [mine,setMine] = useState([]);
   const [busy,setBusy] = useState(false);
+  const [users,setUsers] = useState(null);
+  const isAdmin = !!(me && me.role==='admin');
 
-  const loadMine = async ()=>{ try{ const all = await api('/api/tasks?limit=500'); setMine(all.filter(t=>t.source==='admin'||t.source==='flagship')); }catch(e){} };
+  const loadMine = async ()=>{ try{ const all = await api('/api/tasks?limit=500'); setMine(all.filter(t=>t.source==='admin'||t.source==='flagship'||t.source==='choice_example')); }catch(e){} };
   useEffect(()=>{ loadMine(); },[]);
+  const loadUsers = async ()=>{ try{ const u = await api('/api/admin/users', {headers: authHeaders(authToken)}); setUsers(u); }catch(e){ setUsers([]); } };
+  useEffect(()=>{ if(isAdmin) loadUsers(); },[isAdmin, authToken]);
+  const adminUpdateUser = async (uid, patch)=>{
+    try{ await api(`/api/admin/users/${uid}`, {method:'POST', headers: authHeaders(authToken), body: JSON.stringify(patch)}); showToast('Пользователь обновлён'); loadUsers(); }
+    catch(ex){ showToast(ex.message); }
+  };
 
   const set = (k,v)=>setForm(p=>({...p,[k]:v}));
 
@@ -610,14 +855,15 @@ function AdminView({sections, showToast}){
     if(!form.section_id){ showToast('Выберите раздел'); return; }
     if(!form.question.trim()||!form.answer.trim()){ showToast('Заполните условие и правильный ответ'); return; }
     const options = form.optionsText.split('\n').map(s=>s.trim()).filter(Boolean);
-    if((form.type==='single'||form.type==='multiple') && options.length<2){ showToast('Для тестовых типов укажите варианты — каждый с новой строки'); return; }
+    if((form.type==='single_choice'||form.type==='multi_choice') && options.length<2){ showToast('Для тестовых типов укажите варианты — каждый с новой строки'); return; }
     setBusy(true);
     try{
       try{localStorage.setItem('pt_admin_token', token);}catch(err){}
-      const payload = {...form, section_id:+form.section_id, exam_number:+form.exam_number, difficulty:+form.difficulty,
+      const payload = {...form, task_type: form.type, correct_options: form.answer, section_id:+form.section_id, exam_number:+form.exam_number, difficulty:+form.difficulty,
         tolerance: parseFloat(String(form.tolerance).replace(',','.'))||0.02,
         options: options.length?options:null};
-      const r = await api('/api/tasks', {method:'POST', headers: token?{'X-Admin-Token':token}:{}, body:JSON.stringify(payload)});
+      const hdrs = {...(token?{'X-Admin-Token':token}:{}), ...authHeaders(authToken)};
+      const r = await api('/api/tasks', {method:'POST', headers: hdrs, body:JSON.stringify(payload)});
       showToast(`Задача добавлена (id ${r.id}) и сразу доступна в тренажёре!`);
       setForm({section_id:'', exam_number:1, type:'numeric', difficulty:1, topic:'', question:'', optionsText:'', answer:'', unit:'', solution:'', hint:'', tolerance:'0.02'});
       loadMine();
@@ -627,7 +873,7 @@ function AdminView({sections, showToast}){
 
   const del = async (id)=>{
     if(!window.confirm('Удалить задачу безвозвратно?')) return;
-    try{ await api(`/api/tasks/${id}`, {method:'DELETE', headers: token?{'X-Admin-Token':token}:{},}); showToast('Задача удалена'); loadMine(); }catch(e){ showToast(e.message); }
+    try{ await api(`/api/tasks/${id}`, {method:'DELETE', headers: {...(token?{'X-Admin-Token':token}:{}), ...authHeaders(authToken)},}); showToast('Задача удалена'); loadMine(); }catch(e){ showToast(e.message); }
   };
 
   const inp = "w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-3 font-semibold outline-none focus:ring-2 ring-indigo-500";
@@ -635,7 +881,42 @@ function AdminView({sections, showToast}){
 
   return (
     <div className="max-w-4xl mx-auto space-y-6 fade-up">
-      <div><h1 className="font-display font-black text-2xl sm:text-3xl">Админ-панель</h1><p className="text-slate-500 dark:text-slate-400 font-semibold mt-1">Добавляйте задачи в банк — они мгновенно появятся в тренажёре. Если на сервере задан ADMIN_TOKEN, укажите его ниже.</p></div>
+      <div><h1 className="font-display font-black text-2xl sm:text-3xl">Админ-панель</h1><p className="text-slate-500 dark:text-slate-400 font-semibold mt-1">Добавляйте задачи в банк, вручную включайте Premium пользователям и управляйте ролями. Для задач также подходит токен ADMIN_TOKEN, если он задан на сервере.</p></div>
+
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7 shadow-sm">
+        <h2 className="font-display font-bold text-lg">👥 Пользователи и подписки</h2>
+        {isAdmin ? (
+          users===null ? <p className="text-slate-400 font-semibold text-sm mt-3">Загружаем пользователей…</p>
+          : !users.length ? <p className="text-slate-400 font-semibold text-sm mt-3">Пользователей пока нет.</p>
+          : (
+            <div className="overflow-x-auto mt-4">
+              <table className="w-full text-sm min-w-[640px]">
+                <thead><tr className="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">{['Пользователь','Роль','Premium','Сегодня','Действия'].map(h=><th key={h} className="py-2.5 pr-4 font-extrabold text-xs uppercase tracking-wide">{h}</th>)}</tr></thead>
+                <tbody>
+                  {users.map(u=>(
+                    <tr key={u.id} className="border-b border-slate-50 dark:border-slate-800/60 font-semibold">
+                      <td className="py-3 pr-4"><b>{u.name}</b>{u.is_premium && <span className="text-amber-500"> 👑</span>}<span className="block text-xs text-slate-400 font-bold">{u.has_password?'аккаунт с паролем':'без пароля (гость)'}</span></td>
+                      <td className="py-3 pr-4"><span className={`px-2 py-1 rounded-full text-xs font-extrabold ${u.role==='admin'?'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300':'bg-slate-100 dark:bg-slate-800 text-slate-500'}`}>{u.role}</span></td>
+                      <td className="py-3 pr-4">{u.is_premium ? <span className="bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300 px-2 py-1 rounded-full text-xs font-extrabold">👑 Premium</span> : <span className="text-slate-400 text-xs font-extrabold">нет</span>}</td>
+                      <td className="py-3 pr-4 text-slate-500">{u.limits && !u.limits.unlimited ? `${u.limits.used_today}/${u.limits.limit}` : '∞'}</td>
+                      <td className="py-3"><div className="flex flex-wrap gap-1.5">
+                        <button onClick={()=>adminUpdateUser(u.id, {is_premium: !u.is_premium})} className={`text-xs font-extrabold px-2.5 py-1.5 rounded-lg active:scale-95 transition ${u.is_premium?'bg-slate-100 dark:bg-slate-800 text-slate-500':'bg-amber-500 text-white'}`}>{u.is_premium?'Снять Premium':'👑 Включить Premium'}</button>
+                        <button onClick={()=>adminUpdateUser(u.id, {role: u.role==='admin'?'student':'admin'})} className="text-xs font-extrabold px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 active:scale-95 transition">{u.role==='admin'?'Сделать student':'Сделать admin'}</button>
+                      </div></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : (
+          <div className="mt-3 bg-indigo-50 dark:bg-indigo-950/50 rounded-2xl p-4 text-sm font-semibold">
+            Управление подписками доступно аккаунту с ролью <b>admin</b>. {me ? <>Вы вошли как «{me.name}» (роль: {me.role}).</> : <>Вы не вошли.</>}
+            {' '}<button onClick={onOpenAuth} className="text-indigo-600 dark:text-indigo-400 font-extrabold hover:underline">{me?'Войти под админом':'Войти / зарегистрироваться'}</button>
+            <span className="block text-xs text-slate-400 mt-2">Первый зарегистрированный пользователь автоматически становится администратором.</span>
+          </div>
+        )}
+      </div>
 
       <form onSubmit={submit} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7 space-y-4 shadow-sm">
         <div className="grid sm:grid-cols-2 gap-4">
@@ -650,18 +931,18 @@ function AdminView({sections, showToast}){
           <label className="block"><span className={lbl}>Номер ЕГЭ *</span><select value={form.exam_number} onChange={e=>set('exam_number',e.target.value)} className={inp+" mt-1.5"}>{Array.from({length:30},(_,i)=>i+1).map(n=><option key={n}>{n}</option>)}</select></label>
           <label className="block"><span className={lbl}>Тип ответа *</span>
             <select value={form.type} onChange={e=>set('type',e.target.value)} className={inp+" mt-1.5"}>
-              <option value="numeric">Числовой</option><option value="single">Один вариант</option><option value="multiple">Несколько</option><option value="short">Краткий</option>
+              <option value="numeric">Числовой (numeric)</option><option value="single_choice">Один вариант (single_choice)</option><option value="multi_choice">Несколько (multi_choice)</option><option value="short">Краткий</option>
             </select></label>
           <label className="block"><span className={lbl}>Сложность</span><select value={form.difficulty} onChange={e=>set('difficulty',e.target.value)} className={inp+" mt-1.5"}><option value={1}>★ Базовый</option><option value={2}>★★ Повышенный</option><option value={3}>★★★ Высокий</option></select></label>
           <label className="block"><span className={lbl}>Единица (для чисел)</span><input value={form.unit} onChange={e=>set('unit',e.target.value)} placeholder="м/с" className={inp+" mt-1.5"}/></label>
         </div>
         <label className="block"><span className={lbl}>Тема</span><input value={form.topic} onChange={e=>set('topic',e.target.value)} placeholder="Например: Динамика. Второй закон Ньютона" className={inp+" mt-1.5"}/></label>
         <label className="block"><span className={lbl}>Условие задачи *</span><textarea value={form.question} onChange={e=>set('question',e.target.value)} rows={4} required placeholder="Полный текст условия…" className={inp+" mt-1.5"} /></label>
-        {(form.type==='single'||form.type==='multiple') && (
+        {(form.type==='single_choice'||form.type==='multi_choice') && (
           <label className="block fade-up"><span className={lbl}>Варианты ответа — каждый с новой строки</span><textarea value={form.optionsText} onChange={e=>set('optionsText',e.target.value)} rows={4} placeholder={"Первый вариант\nВторой вариант\nТретий вариант\nЧетвёртый вариант"} className={inp+" mt-1.5"} /></label>
         )}
         <div className="grid sm:grid-cols-2 gap-4">
-          <label className="block"><span className={lbl}>Правильный ответ * {form.type==='single'&&'(номер варианта)'}{form.type==='multiple'&&'(номера через запятую)'}{form.type==='numeric'&&'(число)'}</span><input value={form.answer} onChange={e=>set('answer',e.target.value)} required placeholder={form.type==='multiple'?'1,3':form.type==='single'?'2':'42'} className={inp+" mt-1.5"}/></label>
+          <label className="block"><span className={lbl}>Правильный ответ * {form.type==='single_choice'&&'(номер варианта)'}{form.type==='multi_choice'&&'(номера через запятую)'}{form.type==='numeric'&&'(число)'}</span><input value={form.answer} onChange={e=>set('answer',e.target.value)} required placeholder={form.type==='multi_choice'?'1,3':form.type==='single_choice'?'2':'42'} className={inp+" mt-1.5"}/></label>
           <label className="block"><span className={lbl}>Допустимая погрешность (числовые)</span><input value={form.tolerance} onChange={e=>set('tolerance',e.target.value)} placeholder="0.02" className={inp+" mt-1.5"}/></label>
         </div>
         <label className="block"><span className={lbl}>Подсказка</span><textarea value={form.hint} onChange={e=>set('hint',e.target.value)} rows={2} placeholder="На что обратить внимание в этой задаче…" className={inp+" mt-1.5"}/></label>
@@ -670,11 +951,11 @@ function AdminView({sections, showToast}){
       </form>
 
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7">
-        <h2 className="font-display font-bold text-lg">Добавленные и флагманские задачи ({mine.length})</h2>
+        <h2 className="font-display font-bold text-lg">Добавленные, флагманские и примеры тестовых задач ({mine.length})</h2>
         <div className="space-y-3 mt-4">
           {mine.map(t=>(
             <div key={t.id} className="flex gap-3 items-start bg-slate-50 dark:bg-slate-800/60 rounded-2xl p-4">
-              <div className="flex-1 min-w-0"><p className="font-bold text-sm line-clamp-2">{t.question}</p><p className="text-xs text-slate-400 font-bold mt-1">ЕГЭ №{t.exam_number} · {TYPE_LABEL[t.type]||t.type} · источник: {t.source}</p></div>
+              <div className="flex-1 min-w-0"><p className="font-bold text-sm line-clamp-2">{t.question}</p><p className="text-xs text-slate-400 font-bold mt-1">ЕГЭ №{t.exam_number} · {TYPE_LABEL[taskTypeOf(t)]||taskTypeOf(t)} · источник: {t.source}</p></div>
               <button onClick={()=>del(t.id)} className="shrink-0 bg-rose-100 dark:bg-rose-950 text-rose-600 dark:text-rose-400 font-extrabold text-xs px-3 py-2 rounded-xl active:scale-95 transition">Удалить</button>
             </div>
           ))}
