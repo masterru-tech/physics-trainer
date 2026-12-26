@@ -328,20 +328,21 @@ def usage_today(conn, user_name):
     return int(row[0]) if row else 0
 
 def limits_info(conn, user_name, user_row=None):
-    if user_row is None:
-        user_row = conn.execute("SELECT * FROM users WHERE name=?", (user_name,)).fetchone()
+    # user_row принимаем ТОЛЬКО от вызывающего кода с доверенным контекстом (сессия/админ);
+    # по строке имени роль/Premium никогда не наследуем (гость с ником администратора — обычный гость).
+    if user_row is not None and isinstance(user_row, dict):
+        user_row = None
     used = usage_today(conn, user_name)
     unlimited = is_unlimited(user_row)
     return {"user": user_name, "used_today": used, "limit": None if unlimited else FREE_DAILY_LIMIT,
             "remaining": None if unlimited else max(0, FREE_DAILY_LIMIT - used),
             "is_premium": bool(user_row["is_premium"]) if user_row else False,
-            "role": (user_row["role"] or "student") if user_row else "student",
+            "role": (user_row["role"] or "student") if user_row else "guest",
             "unlimited": unlimited, "day": today_str()}
 
 def check_daily_limit(conn, user_name, new_task_ids, user_row=None):
     """True если в пределах бесплатного дневного лимита. Новые задачи = ещё не решённые сегодня."""
-    if user_row is None:
-        user_row = conn.execute("SELECT * FROM users WHERE name=?", (user_name,)).fetchone()
+    # user_row — только строка сессии (auth_user); гость по имени аккаунта не наследует безлимит
     if is_unlimited(user_row):
         return True
     today = today_str()
@@ -434,11 +435,11 @@ def api_register():
     if len(password) < 4:
         return jsonify(error="Пароль должен быть не короче 4 символов"), 400
     conn = db()
-    existing = conn.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+    existing = conn.execute("SELECT * FROM users WHERE lower(name)=lower(?)", (name,)).fetchone()
     now = datetime.now(timezone.utc).isoformat()
     if existing and (existing["password_hash"] or ""):
         conn.close()
-        return jsonify(error="Пользователь с таким именем уже существует — войдите через «Вход»"), 409
+        return jsonify(error="Имя «%s» уже занято существующим аккаунтом" % existing["name"], name_taken=True, name=existing["name"]), 409
     # первый зарегистрированный пользователь становится администратором (bootstrap для демо/первого запуска)
     has_admin = conn.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0] > 0
     role = "student" if has_admin else "admin"
@@ -464,13 +465,13 @@ def api_login():
     name = (data.get("name") or data.get("username") or "").strip()[:60]
     password = data.get("password") or ""
     conn = db()
-    user = conn.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+    user = conn.execute("SELECT * FROM users WHERE lower(name)=lower(?)", (name,)).fetchone()
     if not user or not (user["password_hash"] or ""):
         conn.close()
-        return jsonify(error="Пользователь не найден или у аккаунта нет пароля. Зарегистрируйтесь."), 401
+        return jsonify(error="Аккаунт «%s» на этом устройстве не найден. Аккаунты хранятся локально и не синхронизируются между устройствами: если аккаунт создан на другом устройстве, его здесь нет. Зарегистрируйтесь под другим именем." % name), 401
     if not verify_password(password, user["password_hash"]):
         conn.close()
-        return jsonify(error="Неверный пароль"), 401
+        return jsonify(error="Неверный пароль для аккаунта «%s». Аккаунты локальные и не синхронизируются между устройствами — пароль от аккаунта с другого устройства здесь не подойдёт. Можно зарегистрироваться под другим именем." % user["name"]), 401
     token = make_token(user)
     pu = public_user(user)
     conn.close()
@@ -499,8 +500,7 @@ def api_limits():
         conn.close()
         return jsonify(user=pu["name"], limits=info, account=pu)
     name = (request.args.get("user") or "guest").strip()[:60] or "guest"
-    row = conn.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
-    info = limits_info(conn, name, row)
+    info = limits_info(conn, name, None)  # гость: права по имени не выдаём
     conn.close()
     return jsonify(user=name, limits=info, account=None)
 
@@ -624,13 +624,15 @@ def api_stats():
         d["question"] = (d.get("question") or "")[:160]
         hist.append(d)
     urow = conn.execute("SELECT * FROM users WHERE name=?", (user,)).fetchone()
-    lim = limits_info(conn, user, urow)
+    au = current_user(conn)
+    trusted_row = au if (au and au["name"] == user) else None
+    lim = limits_info(conn, user, trusted_row)
     conn.close()
     return jsonify(user=user, total_attempts=total, correct_attempts=corr,
                    percent=round(100*corr/total,1) if total else 0,
                    unique_solved=uniq_solved, mastered=mastered,
                    per_section=per_section, history=hist,
-                   limits=lim, account=public_user(urow) if urow else None)
+                   limits=lim, account=public_user(trusted_row) if trusted_row else None)
 
 @app.route("/api/tasks", methods=["POST"])
 def api_create_task():
