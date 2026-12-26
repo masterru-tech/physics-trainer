@@ -79,18 +79,67 @@ function ptGithubCfg() {
     customTasksPath: g.customTasksPath || 'docs/data/custom_tasks.json'
   };
 }
-function ptGithubToken() {
+/* PAT администратора: канонический ключ pt_github_pat (сырая строка, НЕ весь localStorage).
+   Старый ключ pt_admin_token поддерживается для совместимости и мигрируется в pt_github_pat.
+   Выход из аккаунта этот ключ НЕ трогает (см. logout). */
+const PT_GITHUB_PAT_KEY = 'pt_github_pat';
+const PT_GITHUB_PAT_LEGACY_KEY = 'pt_admin_token';
+function ptParseStoredPat(raw) {
+  if (raw === null || raw === undefined) return '';
+  const s = String(raw).trim();
+  if (!s) return '';
   try {
-    const raw = localStorage.getItem('pt_admin_token');
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed) return String(parsed);
-      } catch (e) {}
-      return raw;
+    const parsed = JSON.parse(s);
+    if (typeof parsed === 'string') return parsed.trim();
+    if (parsed) return String(parsed).trim();
+  } catch (e) {}
+  return s;
+}
+function ptReadGithubPat() {
+  try {
+    let pat = ptParseStoredPat(localStorage.getItem(PT_GITHUB_PAT_KEY));
+    if (!pat) {
+      pat = ptParseStoredPat(localStorage.getItem(PT_GITHUB_PAT_LEGACY_KEY));
+      if (pat) {
+        // миграция старого ключа в новый при первой загрузке
+        try {
+          localStorage.setItem(PT_GITHUB_PAT_KEY, pat);
+        } catch (e) {}
+      }
+    }
+    if (pat) return pat;
+  } catch (e) {}
+  try {
+    const v = LS.get(PT_GITHUB_PAT_KEY, '') || LS.get(PT_GITHUB_PAT_LEGACY_KEY, '');
+    if (v) return ptParseStoredPat(v);
+  } catch (e) {}
+  return '';
+}
+/* алиас для читаемости в местах загрузки при инициализации */
+function ptLoadGithubPat() {
+  return ptReadGithubPat();
+}
+function ptSaveGithubPat(value) {
+  const v = value === null || value === undefined ? '' : String(value);
+  try {
+    if (v) {
+      localStorage.setItem(PT_GITHUB_PAT_KEY, v);
+      localStorage.setItem(PT_GITHUB_PAT_LEGACY_KEY, v);
+    } else {
+      localStorage.removeItem(PT_GITHUB_PAT_KEY);
+      localStorage.removeItem(PT_GITHUB_PAT_LEGACY_KEY);
     }
   } catch (e) {}
-  return LS.get('pt_admin_token', '') || '';
+  return v;
+}
+function ptClearSessionPreservingPat() {
+  /* удаляем только сессию/пользователя — pt_github_pat специально сохраняем */
+  try {
+    localStorage.removeItem('pt_token');
+  } catch (e) {}
+}
+function ptGithubToken() {
+  return ptReadGithubPat();
 }
 function ptB64Encode(str) {
   return btoa(unescape(encodeURIComponent(str)));
@@ -1353,7 +1402,11 @@ function useLocal(key, init) {
     setV(prev => {
       const val = typeof nv === 'function' ? nv(prev) : nv;
       try {
-        localStorage.setItem(key, JSON.stringify(val));
+        if (val === '' || val === null || val === undefined) {
+          localStorage.removeItem(key);
+        } else {
+          localStorage.setItem(key, JSON.stringify(val));
+        }
       } catch (e) {}
       return val;
     });
@@ -1414,6 +1467,11 @@ function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', !!dark);
   }, [dark]);
+  useEffect(() => {
+    try {
+      ptLoadGithubPat();
+    } catch (e) {}
+  }, []); /* при инициализации страницы подгружаем/мигрируем PAT в pt_github_pat */
   useEffect(() => {
     loadAll();
   }, []);
@@ -1488,6 +1546,9 @@ function App() {
   };
   const [logoutOpen, setLogoutOpen] = useState(false);
   const logout = () => {
+    /* Выход: удаляем ТОЛЬКО ключ сессии pt_token, всё хранилище целиком не трогаем,
+       а pt_github_pat (PAT администратора) намеренно НЕ очищаем — он нужен после повторного входа. */
+    ptClearSessionPreservingPat();
     setToken('');
     setMe(null);
     showToast('Вы вышли из аккаунта');
@@ -3069,13 +3130,30 @@ function AdminView({
     hint: '',
     tolerance: '0.02'
   });
-  const [token, setToken] = useState(() => {
-    try {
-      return localStorage.getItem('pt_admin_token') || '';
-    } catch (e) {
-      return '';
+  /* PAT: при инициализации всегда подгружаем из localStorage (ключ pt_github_pat, фолбэк — старый pt_admin_token) */
+  const [token, setToken] = useState(() => ptLoadGithubPat());
+  const [showPat, setShowPat] = useState(false);
+  const [patSaved, setPatSaved] = useState(false);
+  /* при каждом вводе (input/change) сразу сохраняем в pt_github_pat — не ждём отправки задачи */
+  const handlePatChange = e => {
+    const v = e && e.target ? e.target.value : '';
+    setToken(v);
+    ptSaveGithubPat(v);
+    setPatSaved(false);
+  };
+  const savePatNow = () => {
+    const v = ptSaveGithubPat(String(token || '').trim());
+    setToken(v);
+    setPatSaved(true);
+    showToast(v ? 'PAT сохранён в localStorage этого браузера (pt_github_pat)' : 'PAT очищен: ключ pt_github_pat удалён из localStorage');
+  };
+  useEffect(() => {
+    const saved = ptLoadGithubPat();
+    if (saved) {
+      setToken(saved);
+      setPatSaved(true);
     }
-  });
+  }, []);
   const [mine, setMine] = useState([]);
   const [busy, setBusy] = useState(false);
   const [syncMsg, setSyncMsg] = useState('');
@@ -3138,9 +3216,7 @@ function AdminView({
     }
     setBusy(true);
     try {
-      try {
-        localStorage.setItem('pt_admin_token', token);
-      } catch (err) {}
+      ptSaveGithubPat(token);
       const payload = {
         ...form,
         task_type: form.type,
@@ -3317,14 +3393,28 @@ function AdminView({
     className: "block"
   }, /*#__PURE__*/React.createElement("span", {
     className: lbl
-  }, "GitHub Fine-grained PAT (Contents: Read & Write)"), /*#__PURE__*/React.createElement("input", {
+  }, "GitHub Fine-grained PAT (Contents: Read & Write)"), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-wrap gap-2 mt-1.5"
+  }, /*#__PURE__*/React.createElement("input", {
+    type: showPat ? 'text' : 'password',
     value: token,
-    onChange: e => setToken(e.target.value),
+    onInput: handlePatChange,
+    onChange: handlePatChange,
     placeholder: "\u0412\u0441\u0442\u0430\u0432\u044C\u0442\u0435 PAT \u0434\u043B\u044F \u043E\u0431\u0449\u0435\u0433\u043E \u0431\u0430\u043D\u043A\u0430",
-    className: inp + " mt-1.5"
-  }), token ? /*#__PURE__*/React.createElement("span", {
+    autoComplete: "off",
+    className: inp + " flex-1 min-w-[180px]"
+  }), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: () => setShowPat(s => !s),
+    title: showPat ? 'Скрыть токен' : 'Показать токен',
+    className: "shrink-0 bg-slate-100 dark:bg-slate-800 font-extrabold text-xs px-3 py-2 rounded-xl active:scale-95 transition"
+  }, showPat ? '🙈 Скрыть' : '👁 Показать'), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: savePatNow,
+    className: "shrink-0 bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs px-3 py-2 rounded-xl active:scale-95 transition"
+  }, "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u044C \u0442\u043E\u043A\u0435\u043D")), token ? /*#__PURE__*/React.createElement("span", {
     className: "block text-xs font-bold text-emerald-600 dark:text-emerald-400 mt-2"
-  }, "\u2713 PAT \u0437\u0430\u0434\u0430\u043D: \u043D\u043E\u0432\u044B\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 \u0438 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u044F \u0431\u0443\u0434\u0443\u0442 \u043A\u043E\u043C\u043C\u0438\u0442\u0438\u0442\u044C\u0441\u044F \u0432 docs/data/custom_tasks.json \u2014 GitHub Pages \u043E\u0431\u043D\u043E\u0432\u0438\u0442\u0441\u044F \u0447\u0435\u0440\u0435\u0437 1\u20132 \u043C\u0438\u043D. \u0422\u043E\u043A\u0435\u043D \u0445\u0440\u0430\u043D\u0438\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0432 localStorage \u044D\u0442\u043E\u0433\u043E \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0430.") : /*#__PURE__*/React.createElement("span", {
+  }, "\u2713 PAT \u0437\u0430\u0434\u0430\u043D: \u043D\u043E\u0432\u044B\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 \u0438 \u0443\u0434\u0430\u043B\u0435\u043D\u0438\u044F \u0431\u0443\u0434\u0443\u0442 \u043A\u043E\u043C\u043C\u0438\u0442\u0438\u0442\u044C\u0441\u044F \u0432 docs/data/custom_tasks.json \u2014 GitHub Pages \u043E\u0431\u043D\u043E\u0432\u0438\u0442\u0441\u044F \u0447\u0435\u0440\u0435\u0437 1\u20132 \u043C\u0438\u043D. \u0422\u043E\u043A\u0435\u043D \u0445\u0440\u0430\u043D\u0438\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0432 localStorage \u044D\u0442\u043E\u0433\u043E \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0430 (\u043A\u043B\u044E\u0447 pt_github_pat), \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u043F\u0440\u0438 \u043A\u0430\u0436\u0434\u043E\u043C \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0438 \u043F\u043E\u043B\u044F \u0438 \u043D\u0435 \u043E\u0447\u0438\u0449\u0430\u0435\u0442\u0441\u044F \u043F\u0440\u0438 \u0432\u044B\u0445\u043E\u0434\u0435 \u0438\u0437 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430.", patSaved ? ' Токен сохранён.' : '') : /*#__PURE__*/React.createElement("span", {
     className: "block text-xs font-bold text-amber-600 dark:text-amber-400 mt-2"
   }, "\u26A0 PAT \u043D\u0435 \u0437\u0430\u0434\u0430\u043D: \u0437\u0430\u0434\u0430\u0447\u0430 \u0441\u043E\u0445\u0440\u0430\u043D\u0438\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E \u0432 \u044D\u0442\u043E\u043C \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0435. \u0427\u0442\u043E\u0431\u044B \u043F\u043E\u0434\u0435\u043B\u0438\u0442\u044C\u0441\u044F \u0441\u043E \u0432\u0441\u0435\u043C\u0438: GitHub \u2192 Settings \u2192 Developer settings \u2192 Fine-grained tokens \u2192 \u0442\u043E\u043A\u0435\u043D \u0441 \u043F\u0440\u0430\u0432\u043E\u043C Contents: Read and write \u043D\u0430 \u0440\u0435\u043F\u043E\u0437\u0438\u0442\u043E\u0440\u0438\u0439 physics-trainer \u2014 \u0438 \u0432\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u0435\u0433\u043E \u0441\u044E\u0434\u0430.")), /*#__PURE__*/React.createElement("label", {
     className: "block"

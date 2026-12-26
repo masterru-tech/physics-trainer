@@ -61,7 +61,7 @@ const taskTypeOf = (t) => { const v = String((t && (t.task_type||t.type))||'nume
 
 function useLocal(key, init){
   const [v,setV] = useState(()=>{ try{ const x=localStorage.getItem(key); return x!==null?JSON.parse(x):init; }catch(e){ return init; } });
-  const set = useCallback((nv)=>{ setV(prev=>{ const val = typeof nv==='function'?nv(prev):nv; try{localStorage.setItem(key,JSON.stringify(val));}catch(e){} return val; }); },[key]);
+  const set = useCallback((nv)=>{ setV(prev=>{ const val = typeof nv==='function'?nv(prev):nv; try{ if(val===''||val===null||val===undefined){ localStorage.removeItem(key); } else { localStorage.setItem(key,JSON.stringify(val)); } }catch(e){} return val; }); },[key]);
   return [v,set];
 }
 
@@ -121,7 +121,7 @@ function App(){
     catch(e){ setMe(null); setToken(''); return null; }
   }
   const onAuthSuccess = (tok, usr)=>{ setToken(tok); setMe(usr); setUser(usr.name); setAuthOpen(false); showToast(`С возвращением, ${usr.name}!${usr.role==='admin'?' (вы администратор)':''}`); };
-  const logout = ()=>{ setToken(''); setMe(null); showToast('Вы вышли из аккаунта'); };
+  const logout = ()=>{ try{localStorage.removeItem('pt_token');}catch(e){} setToken(''); setMe(null); showToast('Вы вышли из аккаунта'); }; /* pt_github_pat намеренно не очищаем */
 
   const totalTasks = sections.reduce((a,s)=>a+(s.task_count||0),0);
 
@@ -833,7 +833,12 @@ function PricingView({me, token, showToast, onOpenAuth, onActivated, goHome}){
 /* ---------------- Admin ---------------- */
 function AdminView({sections, showToast, me, authToken, onOpenAuth}){
   const [form,setForm] = useState({section_id:'', exam_number:1, type:'numeric', difficulty:1, topic:'', question:'', optionsText:'', answer:'', unit:'', solution:'', hint:'', tolerance:'0.02'});
-  const [token,setToken] = useState(()=>{ try{return localStorage.getItem('pt_admin_token')||'';}catch(e){return '';} });
+  const [token,setToken] = useState(()=>{ try{ const v=localStorage.getItem('pt_github_pat')||localStorage.getItem('pt_admin_token')||''; try{ const parsed=JSON.parse(v); if(typeof parsed==='string') return parsed; }catch(e){} return v; }catch(e){return '';} });
+  const [showPat,setShowPat] = useState(false);
+  const savePatStored = (v)=>{ try{ if(v){ localStorage.setItem('pt_github_pat',v); localStorage.setItem('pt_admin_token',v); } else { localStorage.removeItem('pt_github_pat'); localStorage.removeItem('pt_admin_token'); } }catch(e){} };
+  const handlePatChange = (e)=>{ const v=e.target.value; setToken(v); savePatStored(v); };
+  const savePatNow = ()=>{ const v=String(token||'').trim(); savePatStored(v); setToken(v); showToast(v?'PAT сохранён в localStorage этого браузера (pt_github_pat)':'PAT очищен: ключ pt_github_pat удалён из localStorage'); };
+  useEffect(()=>{ try{ const v=localStorage.getItem('pt_github_pat')||localStorage.getItem('pt_admin_token')||''; if(v) setToken(v); }catch(e){} },[]);
   const [mine,setMine] = useState([]);
   const [busy,setBusy] = useState(false);
   const [users,setUsers] = useState(null);
@@ -858,7 +863,7 @@ function AdminView({sections, showToast, me, authToken, onOpenAuth}){
     if((form.type==='single_choice'||form.type==='multi_choice') && options.length<2){ showToast('Для тестовых типов укажите варианты — каждый с новой строки'); return; }
     setBusy(true);
     try{
-      try{localStorage.setItem('pt_admin_token', token);}catch(err){}
+      savePatStored(token);
       const payload = {...form, task_type: form.type, correct_options: form.answer, section_id:+form.section_id, exam_number:+form.exam_number, difficulty:+form.difficulty,
         tolerance: parseFloat(String(form.tolerance).replace(',','.'))||0.02,
         options: options.length?options:null};
@@ -920,7 +925,13 @@ function AdminView({sections, showToast, me, authToken, onOpenAuth}){
 
       <form onSubmit={submit} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-5 sm:p-7 space-y-4 shadow-sm">
         <div className="grid sm:grid-cols-2 gap-4">
-          <label className="block"><span className={lbl}>Токен администратора (если задан)</span><input value={token} onChange={e=>setToken(e.target.value)} placeholder="необязательно" className={inp+" mt-1.5"}/></label>
+          <label className="block"><span className={lbl}>GitHub Fine-grained PAT (Contents: Read &amp; Write)</span>
+            <div className="flex flex-wrap gap-2 mt-1.5">
+              <input type={showPat ? 'text' : 'password'} value={token} onInput={handlePatChange} onChange={handlePatChange} placeholder="Вставьте PAT для общего банка" autoComplete="off" className={inp+" flex-1 min-w-[180px]"}/>
+              <button type="button" onClick={()=>setShowPat(s=>!s)} title={showPat ? 'Скрыть токен' : 'Показать токен'} className="shrink-0 bg-slate-100 dark:bg-slate-800 font-extrabold text-xs px-3 py-2 rounded-xl active:scale-95 transition">{showPat ? '🙈 Скрыть' : '👁 Показать'}</button>
+              <button type="button" onClick={savePatNow} className="shrink-0 bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs px-3 py-2 rounded-xl active:scale-95 transition">Сохранить токен</button>
+            </div>
+            {token ? <span className="block text-xs font-bold text-emerald-600 dark:text-emerald-400 mt-2">✓ PAT задан: токен хранится в localStorage этого браузера (ключ pt_github_pat) и не очищается при выходе из аккаунта.</span> : <span className="block text-xs font-bold text-amber-600 dark:text-amber-400 mt-2">⚠ PAT не задан: вставьте GitHub Fine-grained PAT с правом Contents: Read and write на репозиторий physics-trainer.</span>}</label>
           <label className="block"><span className={lbl}>Раздел *</span>
             <select value={form.section_id} onChange={e=>set('section_id',e.target.value)} className={inp+" mt-1.5"} required>
               <option value="">— выберите —</option>
