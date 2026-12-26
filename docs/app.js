@@ -208,7 +208,7 @@ async function ptGhPutFile(path, obj, message) {
   return await resp.json();
 }
 /* ---- расширенный банк задач по разделам (docs/data/tasks_*.json, +300 задач) ---- */
-const PT_BANK_FILES = ['tasks_mechanics.json', 'tasks_thermo.json', 'tasks_electro.json', 'tasks_optics.json', 'tasks_quantum.json', 'tasks_astro.json'];
+const PT_BANK_FILES = ['tasks_mechanics.json', 'tasks_thermo.json', 'tasks_electro.json', 'tasks_optics.json', 'tasks_quantum.json', 'tasks_astro.json', 'tasks_batch_01.json'];
 let ptBankFiles = {
   tasks: [],
   loaded: false,
@@ -2284,7 +2284,7 @@ function Home({
     className: "font-display font-black text-3xl sm:text-5xl leading-tight mt-3"
   }, "\u0420\u0435\u0448\u0430\u0439. \u041F\u0440\u043E\u0432\u0435\u0440\u044F\u0439.", /*#__PURE__*/React.createElement("br", null), "\u0421\u0434\u0430\u0432\u0430\u0439 \u043D\u0430 \u043C\u0430\u043A\u0441\u0438\u043C\u0443\u043C."), /*#__PURE__*/React.createElement("p", {
     className: "mt-4 text-white/85 font-medium sm:text-lg"
-  }, "480 \u0437\u0430\u0434\u0430\u0447 \u0441 \u043F\u043E\u0448\u0430\u0433\u043E\u0432\u044B\u043C\u0438 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \u0438 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430\u043C\u0438: \u043E\u0442 \u043A\u0438\u043D\u0435\u043C\u0430\u0442\u0438\u043A\u0438 \u0434\u043E \u0430\u0441\u0442\u0440\u043E\u0444\u0438\u0437\u0438\u043A\u0438. \u041C\u0433\u043D\u043E\u0432\u0435\u043D\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u0432 \u0442\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0435 \u2014 \u0447\u0435\u0441\u0442\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C \u044D\u043A\u0437\u0430\u043C\u0435\u043D\u0430 \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C."), /*#__PURE__*/React.createElement("div", {
+  }, sections.reduce((a, s) => a + (s.task_count || 0), 0) || 480, " \u0437\u0430\u0434\u0430\u0447 \u0441 \u043F\u043E\u0448\u0430\u0433\u043E\u0432\u044B\u043C\u0438 \u0440\u0435\u0448\u0435\u043D\u0438\u044F\u043C\u0438 \u0438 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430\u043C\u0438: \u043E\u0442 \u043A\u0438\u043D\u0435\u043C\u0430\u0442\u0438\u043A\u0438 \u0434\u043E \u0430\u0441\u0442\u0440\u043E\u0444\u0438\u0437\u0438\u043A\u0438. \u041C\u0433\u043D\u043E\u0432\u0435\u043D\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 \u0432 \u0442\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0435 \u2014 \u0447\u0435\u0441\u0442\u043D\u044B\u0439 \u0440\u0435\u0436\u0438\u043C \u044D\u043A\u0437\u0430\u043C\u0435\u043D\u0430 \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C."), /*#__PURE__*/React.createElement("div", {
     className: "mt-6 flex flex-wrap gap-3"
   }, /*#__PURE__*/React.createElement("button", {
     onClick: () => quickStart('training'),
