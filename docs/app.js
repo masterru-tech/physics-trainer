@@ -576,27 +576,37 @@ function ptUsedTodaySet(name) {
   return set;
 }
 function ptFindUserByName(name) {
-  return ptUsers().find(u => u.name === name) || null;
+  return ptUsers().find(u => u.name === name) || ptUsers().find(u => ptLbNameKey(u.name) === ptLbNameKey(name)) || null;
+}
+/* Аккаунт по имени доверяем ТОЛЬКО если это текущая сессия: роль/Premium/лимит никогда
+   не наследуются по совпадению гостевого никнейма с именем зарегистрированного пользователя. */
+function ptSessionUserForName(name) {
+  const me = ptCurrentUser();
+  if (!me) return null;
+  return ptLbNameKey(me.name) === ptLbNameKey(name) ? me : null;
 }
 function ptIsUnlimited(row) {
   return !!row && (row.role === 'admin' || !!row.is_premium);
 }
-function ptLimitsInfo(name) {
+function ptLimitsInfo(name, trusted) {
   const row = ptFindUserByName(name);
+  const accountRow = trusted || ptSessionUserForName(name) ? row : null;
   const used = ptUsedTodaySet(name).size;
-  const unlimited = ptIsUnlimited(row);
+  const unlimited = ptIsUnlimited(accountRow);
   return {
     user: name,
     used_today: used,
     limit: unlimited ? null : FREE_DAILY_LIMIT_STATIC,
     remaining: unlimited ? null : Math.max(0, FREE_DAILY_LIMIT_STATIC - used),
-    is_premium: row ? !!row.is_premium : false,
-    role: row ? row.role || 'student' : 'student',
+    is_premium: accountRow ? !!accountRow.is_premium : false,
+    role: accountRow ? accountRow.role || 'student' : 'guest',
+    guest: !accountRow,
     unlimited: unlimited,
     day: ptToday()
   };
 }
 function ptSyncFreeCounter(name) {
+  if (!ptSessionUserForName(name)) return;
   const row = ptFindUserByName(name);
   if (!row) return;
   const users = ptUsers();
@@ -614,7 +624,8 @@ function ptResolveUserName(bodyUser) {
   return n || 'guest';
 }
 function ptCheckLimit(name, newIds) {
-  if (ptIsUnlimited(ptFindUserByName(name))) return true;
+  const su = ptSessionUserForName(name);
+  if (su && ptIsUnlimited(su)) return true;
   const done = ptUsedTodaySet(name);
   const fresh = new Set((newIds || []).filter(id => id !== null && id !== undefined && !done.has(id)));
   return done.size + fresh.size <= FREE_DAILY_LIMIT_STATIC;
@@ -828,10 +839,11 @@ function ptUserAttemptsByKey(key) {
   return out;
 }
 /* Пересчёт и сохранение статистики/XP в профиль пользователя (pt_users_db) — используется и как миграция */
-function ptSyncUserProfileStats(name) {
+function ptSyncUserProfileStats(name, force) {
   const users = ptUsers();
   const i = users.findIndex(u => ptLbNameKey(u.name) === ptLbNameKey(name));
   if (i < 0) return null;
+  if (!force && !ptSessionUserForName(name)) return null; /* гость с чужим ником не пишет в чужой профиль */
   const st = ptComputeXpForAttempts(ptUserAttemptsByKey(ptLbNameKey(name)));
   users[i].xp = st.xp;
   users[i].solved = st.solved;
@@ -845,9 +857,87 @@ function ptSyncUserProfileStats(name) {
 function ptMigrateUserXp() {
   ptUsers().forEach(u => {
     try {
-      ptSyncUserProfileStats(u.name);
+      ptSyncUserProfileStats(u.name, true);
     } catch (e) {}
   });
+}
+function ptExportProfileCode(name) {
+  const row = ptFindUserByName(name);
+  if (!row) throw new Error('Аккаунт не найден на этом устройстве');
+  const payload = {
+    v: 1,
+    type: 'pt-profile',
+    name: row.name,
+    role: row.role === 'admin' ? 'admin' : 'student',
+    is_premium: !!row.is_premium,
+    attempts: ptUserAttemptsByKey(ptLbNameKey(row.name))
+  };
+  return ptB64Encode(JSON.stringify(payload));
+}
+function ptImportProfileCode(code, password) {
+  const failLocal = (status, data) => {
+    const e = new Error(data.message || data.error || 'HTTP ' + status);
+    e.status = status;
+    e.data = data;
+    throw e;
+  };
+  if (!password || String(password).length < 4) failLocal(400, {
+    error: 'Задайте пароль не короче 4 символов — он будет использоваться для входа на этом устройстве'
+  });
+  let data = null;
+  try {
+    data = JSON.parse(ptB64Decode(String(code || '').replace(/\s+/g, '')));
+  } catch (e) {}
+  if (!data || data.type !== 'pt-profile' || !data.name) failLocal(400, {
+    error: 'Код переноса не читается. Проверьте, что код скопирован целиком, без лишних символов.'
+  });
+  const name = String(data.name).trim().slice(0, 60);
+  if (name.length < 2) failLocal(400, {
+    error: 'В коде переноса некорректное имя пользователя'
+  });
+  const existing = ptFindUserByName(name);
+  if (existing && existing.password_hash) failLocal(409, {
+    error: 'Аккаунт «' + name + '» уже существует на этом устройстве. Войдите по паролю.',
+    name_taken: true,
+    name: existing.name
+  });
+  const users = ptUsers();
+  let user;
+  if (existing) {
+    existing.password_hash = ptHash(String(password));
+    user = existing;
+  } else {
+    user = {
+      id: Date.now(),
+      name: name,
+      password_hash: ptHash(String(password)),
+      role: data.role === 'admin' ? 'admin' : 'student',
+      is_premium: !!data.is_premium,
+      free_tasks_used: 0,
+      free_day: '',
+      created_at: new Date().toISOString()
+    };
+    users.push(user);
+  }
+  ptSaveUsers(users);
+  const map = ptAttemptsMap();
+  const cur = Array.isArray(map[name]) ? map[name] : [];
+  const seen = new Set(cur.map(a => String(a.id)));
+  (Array.isArray(data.attempts) ? data.attempts : []).forEach(a => {
+    if (a && !seen.has(String(a.id))) {
+      cur.push(a);
+      seen.add(String(a.id));
+    }
+  });
+  map[name] = cur;
+  LS.set('pt_attempts', map);
+  try {
+    ptSyncUserProfileStats(user.name, true);
+  } catch (e) {}
+  return {
+    token: ptMakeSession(user.id),
+    user: ptPublicUser(user)
+  };
 }
 function ptNormalizeLbEntry(row, source) {
   row = row || {};
@@ -1578,7 +1668,7 @@ const api = async (path, opts = {}) => {
       per_section: per,
       history: hist,
       limits: ptLimitsInfo(name),
-      account: ptPublicUser(row)
+      account: ptSessionUserForName(name) ? ptPublicUser(row) : null
     };
   }
   if (pathname === '/api/reset-stats' && method === 'POST') {
@@ -1599,7 +1689,7 @@ const api = async (path, opts = {}) => {
     return {
       user: name,
       limits: ptLimitsInfo(name),
-      account: ptPublicUser(ptFindUserByName(name))
+      account: ptSessionUserForName(name) ? ptPublicUser(ptFindUserByName(name)) : null
     };
   }
   /* auth */
@@ -1613,10 +1703,35 @@ const api = async (path, opts = {}) => {
       error: 'Пароль должен быть не короче 4 символов'
     });
     const users = ptUsers();
-    const existing = users.find(u => u.name === name);
+    const existing = users.find(u => ptLbNameKey(u.name) === ptLbNameKey(name));
     if (existing && existing.password_hash) fail(409, {
-      error: 'Пользователь с таким именем уже существует — войдите через «Вход»'
+      error: 'Имя «' + existing.name + '» уже занято существующим аккаунтом',
+      name_taken: true,
+      name: existing.name
     });
+    if (!existing) {
+      let takenInLb = false;
+      try {
+        const takenNames = new Set();
+        try {
+          const rr = await ptFetchRemoteLeaderboard(false);
+          if (rr && Array.isArray(rr.entries)) rr.entries.forEach(e => {
+            if (e && e.name) takenNames.add(ptLbNameKey(e.name));
+          });
+        } catch (e) {}
+        try {
+          (ptComputeLocalLeaderboard() || []).forEach(e => {
+            if (e && e.name && e.demo) takenNames.add(ptLbNameKey(e.name));
+          });
+        } catch (e) {}
+        if (takenNames.has(ptLbNameKey(name))) takenInLb = true;
+      } catch (e) {}
+      if (takenInLb) fail(409, {
+        error: 'Имя «' + name + '» уже есть в общем списке лидеров. Возможно, этот аккаунт создан на другом устройстве: в этом браузере его нет, аккаунты локальные и не синхронизируются. Войдите, если пароль подходит здесь, выберите другое имя или импортируйте профиль по коду переноса.',
+        name_taken: true,
+        name: name
+      });
+    }
     const hasAdmin = users.some(u => u.role === 'admin');
     const role = hasAdmin ? 'student' : 'admin';
     let user;
@@ -1647,10 +1762,10 @@ const api = async (path, opts = {}) => {
     const name = String(body.name || body.username || '').trim().slice(0, 60);
     const user = ptFindUserByName(name);
     if (!user || !user.password_hash) fail(401, {
-      error: 'Пользователь не найден или у аккаунта нет пароля. Зарегистрируйтесь.'
+      error: 'Аккаунт «' + name + '» на этом устройстве не найден. Аккаунты хранятся локально в браузере и не синхронизируются между устройствами: если аккаунт был создан на другом телефоне или компьютере, его здесь нет. Зарегистрируйтесь под другим именем или импортируйте профиль по коду переноса (вкладка «Перенос»).'
     });
     if (ptHash(String(body.password || '')) !== user.password_hash) fail(401, {
-      error: 'Неверный пароль'
+      error: 'Неверный пароль для аккаунта «' + user.name + '». Учтите: аккаунты локальные и не синхронизируются между устройствами — пароль от аккаунта с другого устройства здесь не подойдёт. Можно зарегистрироваться под другим именем или перенести профиль кодом переноса (вкладка «Перенос»).'
     });
     return {
       token: ptMakeSession(user.id),
@@ -1692,7 +1807,7 @@ const api = async (path, opts = {}) => {
     });
     return ptUsers().map(u => {
       const p = ptPublicUser(u);
-      p.limits = ptLimitsInfo(u.name);
+      p.limits = ptLimitsInfo(u.name, true);
       p.has_password = !!u.password_hash;
       return p;
     });
@@ -2166,7 +2281,7 @@ function DailyLimitBar({
     className: "flex justify-between text-xs font-extrabold"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-slate-500 dark:text-slate-400"
-  }, "\u0421\u0435\u0433\u043E\u0434\u043D\u044F \u0431\u0435\u0441\u043F\u043B\u0430\u0442\u043D\u043E"), /*#__PURE__*/React.createElement("span", null, limits.used_today, " \u0438\u0437 ", limits.limit, " \u0437\u0430\u0434\u0430\u0447")), /*#__PURE__*/React.createElement("div", {
+  }, limits.role === 'guest' ? 'Гостевой режим: осталось ' + (limits.remaining ?? 10) + ' из ' + (limits.limit || 10) + ' задач сегодня' : 'Сегодня бесплатно'), /*#__PURE__*/React.createElement("span", null, limits.used_today, " \u0438\u0437 ", limits.limit, " \u0437\u0430\u0434\u0430\u0447")), /*#__PURE__*/React.createElement("div", {
     className: "h-2.5 bg-slate-100 dark:bg-slate-800 rounded-full mt-1.5 overflow-hidden"
   }, /*#__PURE__*/React.createElement("div", {
     className: `h-full rounded-full transition-all duration-500 ${pct >= 100 ? 'bg-rose-500' : pct >= 70 ? 'bg-amber-500' : 'bg-gradient-to-r from-indigo-500 to-violet-500'}`,
@@ -2231,6 +2346,7 @@ function Home({
   const [shuffle, setShuffle] = useState(true);
   const [avail, setAvail] = useState(0);
   const [profileDraft, setProfileDraft] = useState(displayName && displayName !== 'Гость' ? displayName : '');
+  const [profileCode, setProfileCode] = useState('');
   const query = useMemo(() => {
     const p = new URLSearchParams();
     if (sectionId) p.set('section_id', sectionId);
@@ -2270,6 +2386,15 @@ function Home({
     nonce: Date.now()
   });
   const perSectionStat = id => (stats?.per_section || []).find(x => x.section_id === id);
+  const guestName = !me && displayName && displayName !== 'Гость' ? displayName : '';
+  const guestNameTaken = guestName ? !!ptFindUserByName(guestName) : false;
+  const exportProfileCode = () => {
+    try {
+      setProfileCode(ptExportProfileCode(me.name));
+    } catch (e) {
+      setProfileCode('');
+    }
+  };
   return /*#__PURE__*/React.createElement("div", {
     className: "space-y-8"
   }, /*#__PURE__*/React.createElement("section", {
@@ -2321,7 +2446,20 @@ function Home({
   }, me.role === 'admin' ? 'администратор' : me.is_premium ? 'Premium' : 'student')), /*#__PURE__*/React.createElement(DailyLimitBar, {
     limits: stats?.limits,
     onPricing: onPricing
-  })) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("label", {
+  }), /*#__PURE__*/React.createElement("button", {
+    onClick: exportProfileCode,
+    className: "mt-3 text-xs font-extrabold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950 border border-indigo-200 dark:border-indigo-900 px-3.5 py-2 rounded-xl active:scale-95 transition"
+  }, "\uD83D\uDD11 \u041A\u043E\u0434 \u043F\u0435\u0440\u0435\u043D\u043E\u0441\u0430 \u043F\u0440\u043E\u0444\u0438\u043B\u044F"), profileCode && /*#__PURE__*/React.createElement("div", {
+    className: "mt-2.5 fade-up"
+  }, /*#__PURE__*/React.createElement("textarea", {
+    readOnly: true,
+    value: profileCode,
+    rows: "3",
+    onFocus: e => e.target.select(),
+    className: "w-full text-[11px] font-mono bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 outline-none break-all"
+  }), /*#__PURE__*/React.createElement("p", {
+    className: "text-[11px] text-slate-400 font-semibold mt-1"
+  }, "\u0421\u043A\u043E\u043F\u0438\u0440\u0443\u0439\u0442\u0435 \u043A\u043E\u0434 \u0446\u0435\u043B\u0438\u043A\u043E\u043C \u0438 \u0432\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043D\u0430 \u0434\u0440\u0443\u0433\u043E\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0435 \u0432\u043E \u0432\u043A\u043B\u0430\u0434\u043A\u0435 \xAB\u041F\u0435\u0440\u0435\u043D\u043E\u0441\xBB \u043E\u043A\u043D\u0430 \u0432\u0445\u043E\u0434\u0430 \u2014 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0438 \u0430\u043A\u043A\u0430\u0443\u043D\u0442 \u043F\u043E\u044F\u0432\u044F\u0442\u0441\u044F \u0442\u0430\u043C."))) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("label", {
     className: "text-xs font-extrabold uppercase tracking-wider text-slate-400"
   }, "\u041F\u0440\u043E\u0444\u0438\u043B\u044C \u0438 \u0434\u043D\u0435\u0432\u043D\u043E\u0439 \u043B\u0438\u043C\u0438\u0442"), /*#__PURE__*/React.createElement("div", {
     className: "flex gap-2 mt-2.5"
@@ -2339,12 +2477,30 @@ function Home({
   }, "OK")), /*#__PURE__*/React.createElement(DailyLimitBar, {
     limits: stats?.limits,
     onPricing: onPricing
-  }), /*#__PURE__*/React.createElement("p", {
+  }), guestNameTaken ? /*#__PURE__*/React.createElement("div", {
+    className: "mt-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-2xl p-3.5 text-sm font-semibold fade-up"
+  }, "\u26A0 \u0418\u043C\u044F \xAB", guestName, "\xBB \u0443\u0436\u0435 \u0437\u0430\u043D\u044F\u0442\u043E \u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u043C \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u043E\u043C. \u0413\u043E\u0441\u0442\u0435\u0432\u043E\u0439 \u043D\u0438\u043A\u043D\u0435\u0439\u043C \u043D\u0435 \u0434\u0430\u0451\u0442 \u043F\u0440\u0430\u0432 \u044D\u0442\u043E\u0433\u043E \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430: \u0432\u044B \u043E\u0441\u0442\u0430\u0451\u0442\u0435\u0441\u044C \u0433\u043E\u0441\u0442\u0435\u043C \u0441 \u043E\u0431\u044B\u0447\u043D\u044B\u043C \u043B\u0438\u043C\u0438\u0442\u043E\u043C, \u0430 \u043F\u0440\u0430\u0432\u0430 \u043F\u043E\u044F\u0432\u044F\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E\u0441\u043B\u0435 \u0432\u0445\u043E\u0434\u0430 \u043F\u043E \u043F\u0430\u0440\u043E\u043B\u044E.", /*#__PURE__*/React.createElement("div", {
+    className: "flex gap-2 mt-2.5 flex-wrap"
+  }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: onOpenAuth,
+    className: "bg-indigo-600 text-white text-xs font-extrabold px-3.5 py-2 rounded-xl active:scale-95 transition"
+  }, "\u0412\u043E\u0439\u0442\u0438 \u0432 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u044E\u0449\u0438\u0439 \u0430\u043A\u043A\u0430\u0443\u043D\u0442"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: () => {
+      setProfileDraft('');
+      setUser('guest');
+    },
+    className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-extrabold px-3.5 py-2 rounded-xl active:scale-95 transition"
+  }, "\u0412\u044B\u0431\u0440\u0430\u0442\u044C \u0434\u0440\u0443\u0433\u043E\u0435 \u0438\u043C\u044F"))) : /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-slate-500 dark:text-slate-400 mt-3 font-medium"
-  }, "\u0421\u0435\u0439\u0447\u0430\u0441 \u0432\u044B \u0433\u043E\u0441\u0442\u044C \xAB", displayName, "\xBB. ", /*#__PURE__*/React.createElement("button", {
+  }, "\u0421\u0435\u0439\u0447\u0430\u0441 \u0432\u044B \u0433\u043E\u0441\u0442\u044C", guestName ? ' «' + guestName + '»' : '', " (\u0431\u0435\u0437 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430): \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ", stats?.limits?.remaining ?? 10, " \u0438\u0437 10 \u0437\u0430\u0434\u0430\u0447 \u0441\u0435\u0433\u043E\u0434\u043D\u044F. \u041D\u0438\u043A\u043D\u0435\u0439\u043C \u043D\u0435 \u0434\u0430\u0451\u0442 \u043F\u0440\u0430\u0432 \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430 \u2014 ", /*#__PURE__*/React.createElement("button", {
     onClick: onOpenAuth,
     className: "text-indigo-600 dark:text-indigo-400 font-extrabold hover:underline"
-  }, "\u0417\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u0443\u0439\u0442\u0435\u0441\u044C"), " \u2014 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0438 Premium \u043F\u0440\u0438\u0432\u044F\u0436\u0443\u0442\u0441\u044F \u043A \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0443."))), /*#__PURE__*/React.createElement("div", {
+  }, "\u0432\u043E\u0439\u0434\u0438\u0442\u0435"), " \u0438\u043B\u0438 ", /*#__PURE__*/React.createElement("button", {
+    onClick: onOpenAuth,
+    className: "text-indigo-600 dark:text-indigo-400 font-extrabold hover:underline"
+  }, "\u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u0443\u0439\u0442\u0435\u0441\u044C"), ", \u0447\u0442\u043E\u0431\u044B \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0438 Premium \u043F\u0440\u0438\u0432\u044F\u0437\u0430\u043B\u0438\u0441\u044C \u043A \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0443."))), /*#__PURE__*/React.createElement("div", {
     className: "md:col-span-3 grid sm:grid-cols-2 gap-4"
   }, /*#__PURE__*/React.createElement("button", {
     onClick: () => setMode('training'),
@@ -3718,7 +3874,7 @@ function StatsView({
     className: "text-indigo-600 dark:text-indigo-400"
   }, user), stats.limits && (stats.limits.unlimited ? /*#__PURE__*/React.createElement("span", {
     className: "text-amber-600 dark:text-amber-400 font-extrabold"
-  }, " \xB7 \uD83D\uDC51 \u0431\u0435\u0437 \u043B\u0438\u043C\u0438\u0442\u0430") : /*#__PURE__*/React.createElement("span", null, " \xB7 \u0441\u0435\u0433\u043E\u0434\u043D\u044F \u0431\u0435\u0441\u043F\u043B\u0430\u0442\u043D\u043E ", stats.limits.used_today, " \u0438\u0437 ", stats.limits.limit, " ", /*#__PURE__*/React.createElement("button", {
+  }, " \xB7 \uD83D\uDC51 \u0431\u0435\u0437 \u043B\u0438\u043C\u0438\u0442\u0430") : /*#__PURE__*/React.createElement("span", null, stats.limits.role === 'guest' ? ' · гостевой режим' : '', " \xB7 \u0441\u0435\u0433\u043E\u0434\u043D\u044F \u0431\u0435\u0441\u043F\u043B\u0430\u0442\u043D\u043E ", stats.limits.used_today, " \u0438\u0437 ", stats.limits.limit, " ", /*#__PURE__*/React.createElement("button", {
     onClick: onPricing,
     className: "text-indigo-600 dark:text-indigo-400 font-extrabold hover:underline"
   }, "\xB7 Premium"))))), /*#__PURE__*/React.createElement("div", {
@@ -4018,28 +4174,44 @@ function AuthModal({
   onSuccess,
   showToast
 }) {
-  const [mode, setMode] = useState('login'); // login | register
+  const [mode, setMode] = useState('login'); // login | register | transfer
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
+  const [transferCode, setTransferCode] = useState('');
+  const [nameTaken, setNameTaken] = useState(null);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const switchMode = m => {
+    setMode(m);
+    setErr('');
+    setNameTaken(null);
+  };
   const submit = async e => {
     e.preventDefault();
     setErr('');
     setBusy(true);
     try {
-      const path = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
-      const d = await api(path, {
-        method: 'POST',
-        body: JSON.stringify({
-          name: name.trim(),
-          password
-        })
-      });
-      onSuccess(d.token, d.user);
-      if (mode === 'register') showToast(d.user.role === 'admin' ? 'Аккаунт создан! Вы первый пользователь — вам выдана роль администратора.' : 'Аккаунт создан!');
+      if (mode === 'transfer') {
+        const d = ptImportProfileCode(transferCode, password);
+        onSuccess(d.token, d.user);
+        showToast('Профиль перенесён на это устройство!');
+      } else {
+        const path = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
+        const d = await api(path, {
+          method: 'POST',
+          body: JSON.stringify({
+            name: name.trim(),
+            password
+          })
+        });
+        onSuccess(d.token, d.user);
+        if (mode === 'register') showToast(d.user.role === 'admin' ? 'Аккаунт создан! Вы первый пользователь — вам выдана роль администратора.' : 'Аккаунт создан!');
+      }
     } catch (ex) {
-      setErr(ex.message);
+      if (ex.data && ex.data.name_taken) {
+        setNameTaken(String(ex.data.name || name.trim()));
+        setErr('');
+      } else setErr(ex.message);
     }
     setBusy(false);
   };
@@ -4054,25 +4226,62 @@ function AuthModal({
     className: "flex items-start justify-between"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("h2", {
     className: "font-display font-black text-2xl"
-  }, mode === 'login' ? 'С возвращением' : 'Создать аккаунт'), /*#__PURE__*/React.createElement("p", {
+  }, mode === 'login' ? 'С возвращением' : mode === 'transfer' ? 'Перенос профиля' : 'Создать аккаунт'), /*#__PURE__*/React.createElement("p", {
     className: "text-sm text-slate-500 dark:text-slate-400 font-semibold mt-1"
-  }, mode === 'login' ? 'Войдите, чтобы продолжить с того же места.' : 'Статистика, лимиты и Premium привяжутся к аккаунту.')), /*#__PURE__*/React.createElement("button", {
+  }, mode === 'login' ? 'Войдите, чтобы продолжить с того же места.' : mode === 'transfer' ? 'Вставьте код переноса, скопированный на старом устройстве, и задайте пароль для входа на этом устройстве.' : 'Статистика, лимиты и Premium привяжутся к аккаунту.')), /*#__PURE__*/React.createElement("button", {
     onClick: onClose,
     className: "w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 font-extrabold shrink-0 active:scale-90 transition"
   }, "\u2715")), /*#__PURE__*/React.createElement("div", {
-    className: "grid grid-cols-2 gap-2 bg-slate-100 dark:bg-slate-800 rounded-2xl p-1.5 mt-5 text-sm font-extrabold text-center"
-  }, [['login', 'Вход'], ['register', 'Регистрация']].map(([m, l]) => /*#__PURE__*/React.createElement("button", {
+    className: "grid grid-cols-3 gap-2 bg-slate-100 dark:bg-slate-800 rounded-2xl p-1.5 mt-5 text-sm font-extrabold text-center"
+  }, [['login', 'Вход'], ['register', 'Регистрация'], ['transfer', 'Перенос']].map(([m, l]) => /*#__PURE__*/React.createElement("button", {
     key: m,
     type: "button",
-    onClick: () => {
-      setMode(m);
-      setErr('');
-    },
+    onClick: () => switchMode(m),
     className: `py-2.5 rounded-xl transition ${mode === m ? 'bg-white dark:bg-slate-900 shadow text-indigo-700 dark:text-indigo-300' : 'text-slate-500'}`
-  }, l))), /*#__PURE__*/React.createElement("form", {
+  }, l))), nameTaken && /*#__PURE__*/React.createElement("div", {
+    className: "mt-4 bg-amber-50 dark:bg-amber-950/40 border-2 border-amber-300 dark:border-amber-800 rounded-2xl px-4 py-3.5 text-sm fade-up"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "font-extrabold text-amber-700 dark:text-amber-300"
+  }, "\u26A0 \u0418\u043C\u044F \xAB", nameTaken, "\xBB \u0443\u0436\u0435 \u0437\u0430\u043D\u044F\u0442\u043E \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u044E\u0449\u0438\u043C \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u043E\u043C \u0432 \u043E\u0431\u0449\u0435\u043C \u0441\u043F\u0438\u0441\u043A\u0435."), /*#__PURE__*/React.createElement("p", {
+    className: "text-xs font-semibold text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed"
+  }, "\u0410\u043A\u043A\u0430\u0443\u043D\u0442\u044B \u0445\u0440\u0430\u043D\u044F\u0442\u0441\u044F \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u043E \u0432 \u044D\u0442\u043E\u043C \u0431\u0440\u0430\u0443\u0437\u0435\u0440\u0435 \u0438 \u043D\u0435 \u0441\u0438\u043D\u0445\u0440\u043E\u043D\u0438\u0437\u0438\u0440\u0443\u044E\u0442\u0441\u044F \u043C\u0435\u0436\u0434\u0443 \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430\u043C\u0438. \u0415\u0441\u043B\u0438 \u044D\u0442\u043E\u0442 \u0430\u043A\u043A\u0430\u0443\u043D\u0442 \u0441\u043E\u0437\u0434\u0430\u043D \u043D\u0430 \u0434\u0440\u0443\u0433\u043E\u043C \u0442\u0435\u043B\u0435\u0444\u043E\u043D\u0435 \u0438\u043B\u0438 \u043A\u043E\u043C\u043F\u044C\u044E\u0442\u0435\u0440\u0435, \u0435\u0433\u043E \u0437\u0434\u0435\u0441\u044C \u043D\u0435\u0442 \u2014 \u0438 \u043F\u0430\u0440\u043E\u043B\u044C \u0441 \u0442\u043E\u0433\u043E \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0430 \u043D\u0435 \u043F\u043E\u0434\u043E\u0439\u0434\u0451\u0442. \u0427\u0442\u043E \u043C\u043E\u0436\u043D\u043E \u0441\u0434\u0435\u043B\u0430\u0442\u044C:"), /*#__PURE__*/React.createElement("div", {
+    className: "flex flex-col sm:flex-row gap-2 mt-3"
+  }, /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: () => {
+      switchMode('login');
+    },
+    className: "flex-1 bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-extrabold px-4 py-2.5 rounded-xl active:scale-95 transition"
+  }, "\u0412\u043E\u0439\u0442\u0438 \u0432 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u044E\u0449\u0438\u0439 \u0430\u043A\u043A\u0430\u0443\u043D\u0442"), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: () => {
+      setName('');
+      setPassword('');
+      setNameTaken(null);
+      setErr('');
+      setMode('register');
+    },
+    className: "flex-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-sm font-extrabold px-4 py-2.5 rounded-xl active:scale-95 transition"
+  }, "\u0412\u044B\u0431\u0440\u0430\u0442\u044C \u0434\u0440\u0443\u0433\u043E\u0435 \u0438\u043C\u044F")), /*#__PURE__*/React.createElement("button", {
+    type: "button",
+    onClick: () => switchMode('transfer'),
+    className: "mt-2.5 text-xs font-extrabold text-indigo-600 dark:text-indigo-400 hover:underline"
+  }, "\u0410\u043A\u043A\u0430\u0443\u043D\u0442 \u043D\u0430 \u0434\u0440\u0443\u0433\u043E\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0435? \u0418\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u0443\u0439\u0442\u0435 \u043F\u0440\u043E\u0444\u0438\u043B\u044C \u043F\u043E \u043A\u043E\u0434\u0443 \u043F\u0435\u0440\u0435\u043D\u043E\u0441\u0430 \u2192")), /*#__PURE__*/React.createElement("form", {
     onSubmit: submit,
     className: "mt-4 space-y-3"
-  }, /*#__PURE__*/React.createElement("label", {
+  }, mode === 'transfer' ? /*#__PURE__*/React.createElement("label", {
+    className: "block"
+  }, /*#__PURE__*/React.createElement("span", {
+    className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
+  }, "\u041A\u043E\u0434 \u043F\u0435\u0440\u0435\u043D\u043E\u0441\u0430 \u043F\u0440\u043E\u0444\u0438\u043B\u044F"), /*#__PURE__*/React.createElement("textarea", {
+    value: transferCode,
+    onChange: e => setTransferCode(e.target.value),
+    required: true,
+    rows: "3",
+    placeholder: "\u0412\u0441\u0442\u0430\u0432\u044C\u0442\u0435 \u043A\u043E\u0434, \u0441\u043A\u043E\u043F\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u0439 \u043D\u0430 \u0441\u0442\u0430\u0440\u043E\u043C \u0443\u0441\u0442\u0440\u043E\u0439\u0441\u0442\u0432\u0435\u2026",
+    className: inp + ' font-mono text-xs break-all',
+    autoFocus: true
+  })) : /*#__PURE__*/React.createElement("label", {
     className: "block"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
@@ -4088,7 +4297,7 @@ function AuthModal({
     className: "block"
   }, /*#__PURE__*/React.createElement("span", {
     className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
-  }, "\u041F\u0430\u0440\u043E\u043B\u044C"), /*#__PURE__*/React.createElement("input", {
+  }, mode === 'transfer' ? 'Пароль для входа на этом устройстве' : 'Пароль'), /*#__PURE__*/React.createElement("input", {
     type: "password",
     value: password,
     onChange: e => setPassword(e.target.value),
@@ -4101,9 +4310,9 @@ function AuthModal({
   }, err), /*#__PURE__*/React.createElement("button", {
     disabled: busy,
     className: "w-full bg-gradient-to-r from-indigo-600 to-violet-600 text-white font-display font-bold py-3.5 rounded-2xl shadow-soft hover:scale-[1.01] active:scale-95 transition disabled:opacity-50"
-  }, busy ? 'Проверяем…' : mode === 'login' ? 'Войти' : 'Зарегистрироваться')), /*#__PURE__*/React.createElement("p", {
+  }, busy ? 'Проверяем…' : mode === 'login' ? 'Войти' : mode === 'transfer' ? 'Импортировать и войти' : 'Зарегистрироваться')), /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-slate-400 font-semibold mt-4 text-center"
-  }, "\u041F\u0435\u0440\u0432\u044B\u0439 \u0437\u0430\u0440\u0435\u0433\u0438\u0441\u0442\u0440\u0438\u0440\u043E\u0432\u0430\u043D\u043D\u044B\u0439 \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C \u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u0441\u044F \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u043E\u043C \u0438 \u043C\u043E\u0436\u0435\u0442 \u0432\u0440\u0443\u0447\u043D\u0443\u044E \u0432\u043A\u043B\u044E\u0447\u0430\u0442\u044C Premium \u0434\u0440\u0443\u0433\u0438\u043C \u0430\u043A\u043A\u0430\u0443\u043D\u0442\u0430\u043C \u0432 \u0430\u0434\u043C\u0438\u043D\u043A\u0435.")));
+  }, mode === 'transfer' ? 'Код переноса можно получить на старом устройстве после входа: кнопка «Код переноса профиля» в блоке аккаунта на главной странице.' : 'Первый зарегистрированный пользователь становится администратором и может вручную включать Premium другим аккаунтам в админке.')));
 }
 
 /* ---------------- Pricing ---------------- */
