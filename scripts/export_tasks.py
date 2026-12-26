@@ -65,6 +65,27 @@ def main():
         })
     conn.close()
 
+    # Расширенный банк по разделам (scripts/generate_bank.py): вливаем в объединённый
+    # экспорт, чтобы data.js/tasks.json содержали все задачи; файлы разделов при этом
+    # остаются источником расширенной части и догружаются загрузчиком с GitHub Pages.
+    import glob as _glob
+    extra = []
+    for path in sorted(_glob.glob(os.path.join(OUT_DIR, "data", "tasks_*.json"))):
+        try:
+            payload = json.load(open(path, encoding="utf-8"))
+            rows = payload["tasks"] if isinstance(payload, dict) else payload
+            extra.extend(rows)
+        except Exception as e:
+            print(f"WARNING: не удалось прочитать {path}: {e}")
+    if extra:
+        seen = {t["id"] for t in tasks}
+        for t in extra:
+            if t["id"] not in seen:
+                tasks.append(t)
+                seen.add(t["id"])
+        tasks.sort(key=lambda t: (t["section_id"], t["exam_number"], t["id"]))
+        print(f"Добавлено задач из файлов разделов: {len(extra)}")
+
     os.makedirs(OUT_DIR, exist_ok=True)
     with open(os.path.join(OUT_DIR, "tasks.json"), "w", encoding="utf-8") as f:
         json.dump(tasks, f, ensure_ascii=False, indent=1)
