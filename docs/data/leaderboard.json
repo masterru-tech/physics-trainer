@@ -1,4 +1,15 @@
 {
-  "updated_at": null,
-  "entries": []
+  "updated_at": "2026-12-26T10:08:59.580Z",
+  "entries": [
+    {
+      "name": "Леонид",
+      "role": "admin",
+      "solved": 0,
+      "correct": 0,
+      "total": 0,
+      "accuracy": 0,
+      "xp": 0,
+      "is_premium": false
+    }
+  ]
 }
