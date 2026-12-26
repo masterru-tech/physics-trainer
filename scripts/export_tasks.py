@@ -36,8 +36,11 @@ def main():
     cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
     rows = conn.execute("SELECT * FROM tasks ORDER BY section_id, exam_number, id").fetchall()
     tasks = []
+    DEMO_SOURCES = {"choice_example", "flagship"}  # только тестовые фикстуры, не публичный банк
     for r in rows:
         d = dict(r)
+        if d.get("source") in DEMO_SOURCES:
+            continue
         try:
             options = json.loads(d["options"]) if d.get("options") else None
         except Exception:
