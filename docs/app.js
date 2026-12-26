@@ -149,6 +149,14 @@ function ptB64Decode(b64) {
   const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
   return new TextDecoder().decode(bytes);
 }
+function ptGhError(status, remoteMsg) {
+  let msg = 'GitHub API ' + status + (remoteMsg ? ': ' + remoteMsg : '');
+  if (status === 401) msg = 'GitHub отклонил запрос (401): PAT недействителен или отозван — проверьте токен в админке';else if (status === 403 && /rate limit/i.test(remoteMsg || '')) msg = 'Превышен лимит запросов GitHub API (403 rate limit) — подождите минуту и повторите';else if (status === 403) msg = 'GitHub запретил доступ (403): у PAT может не быть прав Contents: Read and write на этот репозиторий';else if (status === 404) msg = 'Файл не найден в репозитории (404)';else if (status === 409) msg = 'Конфликт записи на GitHub (409): файл уже изменился — запись повторяется с актуальной версией';
+  const e = new Error(msg);
+  e.status = status;
+  e.ghMessage = remoteMsg || '';
+  return e;
+}
 async function ptGhGetFile(path) {
   const cfg = ptGithubCfg();
   const token = ptGithubToken();
@@ -160,28 +168,52 @@ async function ptGhGetFile(path) {
     headers: headers
   });
   if (resp.status === 404) return null;
-  if (!resp.ok) throw new Error('GitHub API ' + resp.status);
+  if (!resp.ok) {
+    let m = '';
+    try {
+      const j = await resp.clone().json();
+      m = j && j.message || '';
+    } catch (e) {}
+    throw ptGhError(resp.status, m);
+  }
   const meta = await resp.json();
   let data = null;
   if (meta.content) {
     try {
       data = JSON.parse(ptB64Decode(meta.content));
     } catch (e) {}
+    if (data === null) throw new Error('Повреждённый JSON в файле на GitHub (' + path + ') — запись остановлена, чтобы не затереть данные');
+  } else if (meta.download_url) {
+    /* файлы >~1 МБ Contents API отдаёт без content — читаем raw, а не считаем файл пустым */
+    try {
+      const r2 = await fetch(meta.download_url, {
+        headers: headers
+      });
+      if (r2.ok) {
+        data = await r2.json();
+      }
+    } catch (e) {}
+    if (data === null) throw new Error('Не удалось прочитать большой файл с GitHub (' + path + ') — запись остановлена, чтобы не затереть данные');
   }
   return {
     sha: meta.sha,
     data: data
   };
 }
-async function ptGhPutFile(path, obj, message) {
+async function ptGhPutFile(path, obj, message, shaOverride) {
   const cfg = ptGithubCfg();
   const token = ptGithubToken();
   if (!token) throw new Error('Нужен GitHub PAT администратора');
-  let sha = null;
-  try {
-    const cur = await ptGhGetFile(path);
-    if (cur) sha = cur.sha;
-  } catch (e) {}
+  let sha = shaOverride;
+  if (sha === undefined) {
+    sha = null;
+    try {
+      const cur = await ptGhGetFile(path);
+      if (cur) sha = cur.sha;
+    } catch (e) {
+      if (e && e.status) throw e;
+    }
+  }
   const payload = {
     message: message,
     content: ptB64Encode(JSON.stringify(obj, null, 2)),
@@ -198,14 +230,31 @@ async function ptGhPutFile(path, obj, message) {
     body: JSON.stringify(payload)
   });
   if (!resp.ok) {
-    let msg = 'GitHub API ' + resp.status;
+    let m = '';
     try {
       const j = await resp.json();
-      if (j && j.message) msg = j.message;
+      m = j && j.message || '';
     } catch (e) {}
-    throw new Error(msg);
+    throw ptGhError(resp.status, m);
   }
   return await resp.json();
+}
+/* Атомарное «прочитал актуальное → пересобрал объект → записал с тем же SHA» с ретраями при 409:
+   защита от потерянных обновлений при параллельной записи двух клиентов. */
+async function ptGhWriteWithRetry(path, build, message) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const cur = await ptGhGetFile(path);
+    const obj = await build(cur ? cur.data : null);
+    try {
+      return await ptGhPutFile(path, obj, message, cur ? cur.sha : null);
+    } catch (e) {
+      lastErr = e;
+      if (e && e.status === 409 && attempt < 2) continue;
+      throw e;
+    }
+  }
+  throw lastErr || new Error('GitHub: не удалось записать файл ' + path);
 }
 /* ---- расширенный банк задач по разделам (docs/data/tasks_*.json, +300 задач) ---- */
 const PT_BANK_FILES = ['tasks_mechanics.json', 'tasks_thermo.json', 'tasks_electro.json', 'tasks_optics.json', 'tasks_quantum.json', 'tasks_astro.json', 'tasks_batch_01.json', 'tasks_batch_02.json', 'tasks_batch_03.json', 'tasks_batch_04.json'];
@@ -306,29 +355,31 @@ async function ptSyncCustomBankToGithub(message) {
     reason: 'no_token'
   };
   const cfg = ptGithubCfg();
-  const cur = await ptGhGetFile(cfg.customTasksPath);
-  const remoteTasks = cur && cur.data && Array.isArray(cur.data.tasks) ? cur.data.tasks : [];
-  const remoteHidden = cur && cur.data && Array.isArray(cur.data.hidden_ids) ? cur.data.hidden_ids : [];
-  const byId = new Map();
-  const put = t => {
-    if (t && t.id !== undefined && t.id !== null) byId.set(String(t.id), t);
-  };
-  remoteTasks.forEach(put);
-  (ptRemoteBank.tasks || []).forEach(put);
-  LS.get('pt_custom_tasks', []).forEach(put);
+  const localCustom = LS.get('pt_custom_tasks', []);
   const deletedLocal = LS.get('pt_deleted_tasks', []).map(String);
-  const hiddenSet = new Set([].concat(remoteHidden.map(String), deletedLocal));
-  const mergedTasks = [...byId.values()].filter(t => !hiddenSet.has(String(t.id)));
-  const mergedHidden = [...hiddenSet].map(id => {
-    const n = Number(id);
-    return String(n) === id && isFinite(n) ? n : id;
-  });
-  const obj = {
-    updated_at: new Date().toISOString(),
-    tasks: mergedTasks,
-    hidden_ids: mergedHidden
-  };
-  await ptGhPutFile(cfg.customTasksPath, obj, message || 'Update shared task bank via Physics Trainer');
+  let mergedTasks = [],
+    mergedHidden = [];
+  await ptGhWriteWithRetry(cfg.customTasksPath, remoteData => {
+    const remoteTasks = remoteData && Array.isArray(remoteData.tasks) ? remoteData.tasks : [];
+    const remoteHidden = remoteData && Array.isArray(remoteData.hidden_ids) ? remoteData.hidden_ids : [];
+    const byId = new Map();
+    const put = t => {
+      if (t && t.id !== undefined && t.id !== null) byId.set(String(t.id), t);
+    };
+    remoteTasks.forEach(put);
+    localCustom.forEach(put);
+    const hiddenSet = new Set([].concat(remoteHidden.map(String), deletedLocal));
+    mergedTasks = [...byId.values()].filter(t => !hiddenSet.has(String(t.id)));
+    mergedHidden = [...hiddenSet].map(id => {
+      const n = Number(id);
+      return String(n) === id && isFinite(n) ? n : id;
+    });
+    return {
+      updated_at: new Date().toISOString(),
+      tasks: mergedTasks,
+      hidden_ids: mergedHidden
+    };
+  }, message || 'Update shared task bank via Physics Trainer');
   ptRemoteBank.tasks = mergedTasks;
   ptRemoteBank.hidden_ids = mergedHidden;
   ptRemoteBank.fetched = true;
@@ -570,7 +621,7 @@ function ptUserAttempts(name) {
 function ptUsedTodaySet(name) {
   const today = ptToday();
   const set = new Set();
-  ptUserAttempts(name).forEach(a => {
+  ptUserAttemptsByKey(ptLbNameKey(name)).forEach(a => {
     if (String(a.created_at || '').slice(0, 10) === today && a.task_id !== null && a.task_id !== undefined) set.add(a.task_id);
   });
   return set;
@@ -632,8 +683,10 @@ function ptCheckLimit(name, newIds) {
 }
 function ptParseNumber(s) {
   if (s === null || s === undefined) return null;
-  const str = String(s).trim().replace(/\u2212/g, '-').replace(/−/g, '-');
-  const m = str.match(/-?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?/);
+  let str = String(s).trim().replace(/\u2212/g, '-').replace(/−/g, '-');
+  /* разряды через пробелы: «1 000» → «1000» (пробел только между цифрами) */
+  str = str.replace(/(\d)[ \u00A0\u202F\u2009](?=\d)/g, '$1').replace(/(\d)[ \u00A0\u202F\u2009](?=\d)/g, '$1');
+  const m = str.match(/[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?/);
   if (!m) return null;
   const v = parseFloat(m[0].replace(',', '.'));
   return isNaN(v) ? null : v;
@@ -699,7 +752,70 @@ function ptCheckAnswer(task, userAnswer) {
   if (gn !== null && en !== null) return Math.trunc(gn) === Math.trunc(en);
   return u === e;
 }
-function ptRecordAttempt(name, task, userAnswer, mode, usedHint) {
+/* Единая валидация задачи (POST /api/tasks и импорт JSON): диапазоны, размеры, корректность ответа.
+   Битые/вредоносные записи отклоняются, а не ломают банк и рендер. */
+function ptValidateTaskFields(raw) {
+  const bad = m => ({
+    ok: false,
+    error: m
+  });
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return bad('Задача должна быть объектом');
+  const tt = taskTypeOf({
+    task_type: raw.task_type || raw.type
+  });
+  const question = String(raw.question === null || raw.question === undefined ? '' : raw.question).trim();
+  if (!question) return bad('missing required field: question');
+  if (question.length > 4000) return bad('question слишком длинный (макс. 4000 символов)');
+  let correct = raw.correct_options !== undefined && raw.correct_options !== null && raw.correct_options !== '' ? raw.correct_options : raw.answer;
+  if (correct === undefined || correct === null || correct === '') return bad('missing required field: correct_options (answer)');
+  const sectionId = +raw.section_id;
+  if (!ptBaseSections().some(x => x.id === sectionId)) return bad('bad section_id');
+  const examNumber = +raw.exam_number;
+  if (!Number.isInteger(examNumber) || examNumber < 1 || examNumber > 30) return bad('exam_number должен быть от 1 до 30');
+  const difficulty = Math.min(3, Math.max(1, Math.round(+raw.difficulty || 1)));
+  let options = null;
+  if (raw.options !== undefined && raw.options !== null) {
+    if (!Array.isArray(raw.options)) return bad('options должен быть массивом строк');
+    if (raw.options.length > 8) return bad('Слишком много вариантов ответа (макс. 8)');
+    options = raw.options.map(o => String(o === null || o === undefined ? '' : o).slice(0, 500));
+    if (options.some(o => o === '')) return bad('Пустой вариант ответа');
+  }
+  const corrStr = Array.isArray(correct) ? correct.join(',') : String(correct);
+  if (tt === 'single_choice' || tt === 'multi_choice') {
+    if (!options || options.length < 2) return bad('Для тестовых типов нужны options — список из минимум 2 вариантов');
+    const set = ptParseIndexSet(corrStr);
+    if (!set.size) return bad('Некорректный правильный ответ для тестового типа');
+    if ([...set].some(i => i < 1 || i > options.length)) return bad('Правильный ответ вне списка вариантов');
+    if (tt === 'single_choice' && set.size !== 1) return bad('Для single_choice нужен ровно один правильный вариант');
+  } else if (tt === 'numeric') {
+    if (ptParseNumber(corrStr) === null) return bad('Правильный ответ numeric должен быть числом');
+  } else if (tt === 'short') {
+    if (!String(corrStr).trim() || String(corrStr).length > 200) return bad('Некорректный правильный ответ для short');
+  }
+  let tolerance = parseFloat(String(raw.tolerance !== undefined ? raw.tolerance : 0.02).replace(',', '.'));
+  if (!(tolerance > 0) || tolerance > 1 || !isFinite(tolerance)) tolerance = 0.02;
+  return {
+    ok: true,
+    fields: {
+      section_id: sectionId,
+      exam_number: examNumber,
+      difficulty: difficulty,
+      task_type: tt,
+      type: tt,
+      question: question,
+      options: options,
+      correct_options: corrStr,
+      answer: corrStr,
+      topic: String(raw.topic || '').slice(0, 200) || 'Добавлено вручную',
+      unit: String(raw.unit || '').slice(0, 100),
+      tolerance: tolerance,
+      solution: String(raw.solution || '').slice(0, 4000),
+      hint: String(raw.hint || '').slice(0, 4000),
+      criteria: String(raw.criteria || '').slice(0, 2000)
+    }
+  };
+}
+function ptRecordAttempt(name, task, userAnswer, mode, usedHint, opts) {
   const rec = {
     id: Date.now() + '-' + ptRand(6),
     user_name: name,
@@ -714,6 +830,7 @@ function ptRecordAttempt(name, task, userAnswer, mode, usedHint) {
     used_hint: usedHint ? 1 : 0,
     created_at: new Date().toISOString()
   };
+  if (opts && opts.overLimit) rec.over_limit = 1;
   /* XP до этого ответа — чтобы вернуть gain; после записи профиль пересчитывается из всей истории */
   let xpBefore = 0;
   try {
@@ -814,10 +931,13 @@ function ptComputeXpForAttempts(attempts) {
     if (ptAttemptCorrect(a)) {
       correct++;
       if (a.task_id !== null && a.task_id !== undefined) solvedSet.add(String(a.task_id));
-      xp += a.mode === 'exam' ? PT_XP_RULES.correct_exam : PT_XP_RULES.correct_training;
-      streak++;
-      if (streak >= PT_XP_RULES.streak_from) xp += PT_XP_RULES.streak_bonus;
-    } else streak = 0;
+      if (!a.over_limit) {
+        xp += a.mode === 'exam' ? PT_XP_RULES.correct_exam : PT_XP_RULES.correct_training;
+        streak++;
+        if (streak >= PT_XP_RULES.streak_from) xp += PT_XP_RULES.streak_bonus;
+      }
+      /* over_limit (сверх дневного лимита) — попытка в статистике есть, XP нет, серия не прерывается */
+    } else if (!a.over_limit) streak = 0;
   });
   const total = sorted.length;
   return {
@@ -1210,9 +1330,22 @@ async function ptPushLeaderboardEntries(entries) {
   if (mode === 'github') {
     if (!ptGithubToken()) throw new Error('Нужен GitHub PAT администратора (поле в админке), чтобы отправить лидерборд');
     const gh = ptGithubCfg();
-    await ptGhPutFile(gh.leaderboardPath, {
-      updated_at: new Date().toISOString(),
-      entries: rows
+    await ptGhWriteWithRetry(gh.leaderboardPath, remoteData => {
+      const remoteRows = remoteData && Array.isArray(remoteData.entries) ? remoteData.entries.map(r => ptNormalizeLbEntry(r, 'remote')) : [];
+      const merged = ptMergeLbEntries(remoteRows, rows);
+      return {
+        updated_at: new Date().toISOString(),
+        entries: merged.filter(e => !e.demo).map(e => ({
+          name: e.name,
+          role: e.role || 'student',
+          solved: +e.solved || 0,
+          correct: +e.correct || 0,
+          total: +e.total || 0,
+          accuracy: +e.accuracy || 0,
+          xp: +e.xp || 0,
+          is_premium: !!e.is_premium
+        }))
+      };
     }, 'Update leaderboard via Physics Trainer');
     return {
       ok: true,
@@ -1363,46 +1496,30 @@ const api = async (path, opts = {}) => {
     const custom = LS.get('pt_custom_tasks', []);
     let imported = 0,
       skipped = 0;
-    incoming.forEach((raw, idx) => {
-      const correct = raw.correct_options !== undefined && raw.correct_options !== null && raw.correct_options !== '' ? raw.correct_options : raw.answer;
-      if (!raw || !raw.question || correct === undefined || correct === null || correct === '') {
+    const toProcess = incoming.slice(0, 1000);
+    skipped += incoming.length - toProcess.length;
+    toProcess.forEach((raw, idx) => {
+      const v = ptValidateTaskFields(raw);
+      if (!v.ok) {
         skipped++;
         return;
       }
-      const tt = taskTypeOf({
-        task_type: raw.task_type || raw.type
-      });
-      let id = raw.id !== undefined && raw.id !== null && raw.id !== '' ? raw.id : 'custom-import-' + Date.now() + '-' + idx;
-      if (ptBaseTasks().some(b => String(b.id) === String(id)) || custom.some(c => String(c.id) === String(id))) {
-        id = 'custom-import-' + Date.now() + '-' + idx;
+      let id = raw.id !== undefined && raw.id !== null && raw.id !== '' ? String(raw.id).slice(0, 80) : 'custom-import-' + Date.now() + '-' + idx;
+      if (ptBaseTasks().some(b => String(b.id) === id) || custom.some(c => String(c.id) === id) || ptAllTasks().some(t => String(t.id) === id)) {
+        id = 'custom-import-' + Date.now() + '-' + idx + '-' + ptRand(4);
       }
-      const corrStr = Array.isArray(correct) ? correct.join(',') : String(correct);
-      const task = {
-        id: id,
-        section_id: +raw.section_id || 1,
-        section_name: raw.section_name || '',
-        exam_number: +raw.exam_number || 1,
-        topic: raw.topic || 'Импортировано',
-        task_type: tt,
-        type: tt,
-        question: String(raw.question),
-        options: Array.isArray(raw.options) ? raw.options : null,
-        correct_options: corrStr,
-        answer: corrStr,
-        unit: raw.unit || '',
-        tolerance: parseFloat(String(raw.tolerance || 0.02).replace(',', '.')) || 0.02,
-        solution: raw.solution || '',
-        hint: raw.hint || '',
-        difficulty: +raw.difficulty || 1,
+      custom.push(Object.assign({
+        id: id
+      }, v.fields, {
         source: 'admin'
-      };
-      custom.push(task);
+      }));
       imported++;
     });
     LS.set('pt_custom_tasks', custom);
     if (Array.isArray(body.hidden_ids) && body.hidden_ids.length) {
       const deleted = LS.get('pt_deleted_tasks', []);
-      body.hidden_ids.forEach(id => {
+      body.hidden_ids.slice(0, 5000).forEach(id => {
+        if (typeof id !== 'string' && typeof id !== 'number') return;
         if (!deleted.map(String).includes(String(id))) deleted.push(isNaN(+id) ? id : +id);
       });
       LS.set('pt_deleted_tasks', deleted);
@@ -1448,7 +1565,7 @@ const api = async (path, opts = {}) => {
         list[j] = tmp;
       }
     }
-    const lim = Math.min(parseInt(q.get('limit') || '200', 10) || 200, 500);
+    const lim = Math.max(1, Math.min(parseInt(q.get('limit') || '200', 10) || 200, 500));
     const secNames = {};
     ptBaseSections().forEach(s => secNames[s.id] = s.name);
     return list.slice(0, lim).map(t => {
@@ -1481,36 +1598,22 @@ const api = async (path, opts = {}) => {
     return d;
   }
   if (pathname === '/api/tasks' && method === 'POST') {
-    const canon = taskTypeOf({
-      task_type: body.task_type || body.type
+    const meCreate = ptCurrentUser();
+    if (!meCreate || meCreate.role !== 'admin') fail(403, {
+      error: 'Добавление задач доступно только администратору (войдите аккаунтом с ролью admin)'
     });
-    let correct = body.correct_options;
-    if (correct === undefined || correct === null || correct === '') correct = body.answer;
-    if (!body.section_id || !body.exam_number || !body.question || correct === undefined || correct === null || correct === '') fail(400, {
-      error: 'missing required field: section_id / exam_number / question / correct_options (answer)'
+    const v = ptValidateTaskFields(body);
+    if (!v.ok) fail(400, {
+      error: v.error
     });
-    if ((canon === 'single_choice' || canon === 'multi_choice') && (!Array.isArray(body.options) || body.options.length < 2)) fail(400, {
-      error: 'Для тестовых типов нужны options — список из минимум 2 вариантов'
-    });
-    const corrStr = Array.isArray(correct) ? correct.join(',') : String(correct);
-    const task = {
-      id: 'custom-' + Date.now(),
-      section_id: +body.section_id,
-      exam_number: +body.exam_number,
-      topic: body.topic || 'Добавлено вручную',
-      task_type: canon,
-      type: canon,
-      question: body.question,
-      options: body.options || null,
-      correct_options: corrStr,
-      answer: corrStr,
-      unit: body.unit || '',
-      tolerance: parseFloat(String(body.tolerance || 0.02).replace(',', '.')) || 0.02,
-      solution: body.solution || '',
-      hint: body.hint || '',
-      difficulty: +body.difficulty || 1,
+    const existingIds = new Set(ptAllTasks().map(t => String(t.id)));
+    let nid = 'custom-' + Date.now() + '-' + ptRand(4);
+    while (existingIds.has(nid)) nid = 'custom-' + Date.now() + '-' + ptRand(6);
+    const task = Object.assign({
+      id: nid
+    }, v.fields, {
       source: 'admin'
-    };
+    });
     const custom = LS.get('pt_custom_tasks', []);
     custom.push(task);
     LS.set('pt_custom_tasks', custom);
@@ -1528,8 +1631,8 @@ const api = async (path, opts = {}) => {
     return {
       ok: true,
       id: task.id,
-      task_type: canon,
-      correct_options: corrStr,
+      task_type: v.fields.task_type,
+      correct_options: v.fields.correct_options,
       synced: synced,
       syncMessage: syncMsg
     };
@@ -1627,18 +1730,18 @@ const api = async (path, opts = {}) => {
   /* stats / limits / reset */
   if (pathname === '/api/stats' && method === 'GET') {
     const name = ptResolveUserName(q.get('user'));
-    const attempts = ptUserAttempts(name);
+    const attempts = ptUserAttemptsByKey(ptLbNameKey(name));
     const total = attempts.length;
-    const corrN = attempts.filter(a => a.is_correct).length;
-    const uniq = new Set(attempts.filter(a => a.is_correct).map(a => a.task_id)).size;
+    const corrN = attempts.filter(a => ptAttemptCorrect(a)).length;
+    const uniq = new Set(attempts.filter(a => ptAttemptCorrect(a)).map(a => a.task_id)).size;
     const byTask = {};
     attempts.forEach(a => {
-      byTask[a.task_id] = Math.max(byTask[a.task_id] || 0, a.is_correct ? 1 : 0);
+      byTask[a.task_id] = Math.max(byTask[a.task_id] || 0, ptAttemptCorrect(a) ? 1 : 0);
     });
     const mastered = Object.values(byTask).filter(v => v === 1).length;
     const per = ptBaseSections().map(s => {
       const mine = attempts.filter(a => a.section_id === s.id);
-      const c = mine.filter(a => a.is_correct).length;
+      const c = mine.filter(a => ptAttemptCorrect(a)).length;
       return {
         section_id: s.id,
         name: s.name,
@@ -1674,7 +1777,10 @@ const api = async (path, opts = {}) => {
   if (pathname === '/api/reset-stats' && method === 'POST') {
     const name = ptResolveUserName(body.user);
     const map = ptAttemptsMap();
-    map[name] = [];
+    const nameKey = ptLbNameKey(name);
+    Object.keys(map).forEach(k => {
+      if (ptLbNameKey(k) === nameKey) map[k] = [];
+    });
     LS.set('pt_attempts', map);
     try {
       ptSyncUserProfileStats(name);
@@ -2189,7 +2295,12 @@ function App() {
     sections: sections,
     showToast: showToast,
     onExit: () => go('home'),
-    onRestart: () => setRunnerNonce(Date.now()),
+    onRestart: () => {
+      try {
+        ptClearExamSession(effKey);
+      } catch (e) {}
+      setRunnerNonce(Date.now());
+    },
     onStats: () => {
       loadStats();
       setView('stats');
@@ -2424,7 +2535,7 @@ function Home({
     className: "mt-7 flex flex-wrap gap-2 text-xs font-bold"
   }, /*#__PURE__*/React.createElement("span", {
     className: "bg-white/15 rounded-full px-3 py-1.5"
-  }, "\uD83D\uDCDA ", sections.reduce((a, s) => a + (s.task_count || 0), 0) || 180, " \u0437\u0430\u0434\u0430\u0447"), /*#__PURE__*/React.createElement("span", {
+  }, "\uD83D\uDCDA ", sections.reduce((a, s) => a + (s.task_count || 0), 0) || 480, " \u0437\u0430\u0434\u0430\u0447"), /*#__PURE__*/React.createElement("span", {
     className: "bg-white/15 rounded-full px-3 py-1.5"
   }, "\uD83E\uDDE9 6 \u0440\u0430\u0437\u0434\u0435\u043B\u043E\u0432 \xD7 30 \u043D\u043E\u043C\u0435\u0440\u043E\u0432"), /*#__PURE__*/React.createElement("span", {
     className: "bg-white/15 rounded-full px-3 py-1.5"
@@ -2467,12 +2578,12 @@ function Home({
     value: profileDraft,
     onChange: e => setProfileDraft(e.target.value),
     onKeyDown: e => {
-      if (e.key === 'Enter') setUser(profileDraft.trim() || 'guest');
+      if (e.key === 'Enter') setUser((profileDraft.trim() || 'guest').slice(0, 60));
     },
     placeholder: "\u041D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: anna",
     className: "flex-1 min-w-0 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 font-bold outline-none focus:ring-2 ring-indigo-500"
   }), /*#__PURE__*/React.createElement("button", {
-    onClick: () => setUser(profileDraft.trim() || 'guest'),
+    onClick: () => setUser((profileDraft.trim() || 'guest').slice(0, 60)),
     className: "bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold px-4 rounded-xl active:scale-95 transition"
   }, "OK")), /*#__PURE__*/React.createElement(DailyLimitBar, {
     limits: stats?.limits,
@@ -2643,6 +2754,40 @@ function Home({
   }, "\uD83D\uDCA1 \u0415\u0434\u0438\u043D\u0438\u0446\u044B \u0438\u0437\u043C\u0435\u0440\u0435\u043D\u0438\u044F \u0443\u0447\u0438\u0442\u044B\u0432\u0430\u044E\u0442\u0441\u044F: \u0434\u043B\u044F \u0447\u0438\u0441\u043B\u043E\u0432\u044B\u0445 \u043E\u0442\u0432\u0435\u0442\u043E\u0432 \u0434\u043E\u043F\u0443\u0441\u0442\u0438\u043C\u0430 \u043F\u043E\u0433\u0440\u0435\u0448\u043D\u043E\u0441\u0442\u044C (\u043E\u0431\u044B\u0447\u043D\u043E 2%, \u0434\u043B\u044F \u03C0-\u0437\u0430\u0434\u0430\u0447 \u2014 5%). \u0412\u0432\u043E\u0434\u0438\u0442\u0435 \u0447\u0438\u0441\u043B\u043E \u0441 \u0435\u0434\u0438\u043D\u0438\u0446\u0435\u0439 \u0438\u043B\u0438 \u0431\u0435\u0437 \u2014 \u0440\u0430\u0437\u0431\u0435\u0440\u0451\u0442\u0441\u044F \u043F\u0430\u0440\u0441\u0435\u0440.")));
 }
 
+/* ---- персист сессии обычного экзамена: очередь/ответы/дедлайн переживают перезагрузку ---- */
+const PT_EXAM_SESSION_KEY = 'pt_exam_session_v1';
+function ptGetExamSession(user) {
+  try {
+    const all = LS.get(PT_EXAM_SESSION_KEY, {});
+    return all && all[String(user || 'guest')] || null;
+  } catch (e) {
+    return null;
+  }
+}
+function ptSaveExamSession(user, sess) {
+  try {
+    const all = LS.get(PT_EXAM_SESSION_KEY, {});
+    all[String(user || 'guest')] = sess;
+    LS.set(PT_EXAM_SESSION_KEY, all);
+  } catch (e) {}
+}
+function ptClearExamSession(user) {
+  try {
+    const all = LS.get(PT_EXAM_SESSION_KEY, {});
+    delete all[String(user || 'guest')];
+    LS.set(PT_EXAM_SESSION_KEY, all);
+  } catch (e) {}
+}
+function ptExamCfgSig(cfg) {
+  return JSON.stringify({
+    m: cfg.mode || 'training',
+    s: cfg.sectionId || '',
+    n: cfg.examNumber || '',
+    d: cfg.difficulty || '',
+    c: cfg.count || ''
+  });
+}
+
 /* ---------------- Runner ---------------- */
 function Runner({
   cfg,
@@ -2664,6 +2809,9 @@ function Runner({
   const [showHint, setShowHint] = useState({});
   const [examResults, setExamResults] = useState(null);
   const [timeLeft, setTimeLeft] = useState(null);
+  const [deadline, setDeadline] = useState(null);
+  const deadlineRef = useRef(null);
+  const examFinishingRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [loadErr, setLoadErr] = useState('');
   const [paywall, setPaywall] = useState(null); // {used, limit} когда бесплатный лимит исчерпан
@@ -2674,23 +2822,61 @@ function Runner({
     loadQueue();
   }, []);
   useEffect(() => {
-    if (!isExam || examResults || !queue) return;
-    setTimeLeft(queue.length * 180);
-    const t = setInterval(() => {
-      setTimeLeft(s => {
-        if (s <= 1) {
-          clearInterval(t);
-          finishExam(true);
-          return 0;
-        }
-        return s - 1;
-      });
-    }, 1000);
+    deadlineRef.current = deadline;
+  }, [deadline]);
+  useEffect(() => {
+    if (!isExam || examResults || !queue || !deadline) return;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((deadlineRef.current - Date.now()) / 1000));
+      setTimeLeft(left);
+      if (left <= 0 && !examFinishingRef.current) {
+        examFinishingRef.current = true;
+        finishExam(true);
+      }
+    };
+    tick();
+    const t = setInterval(tick, 1000);
     return () => clearInterval(t);
     // eslint-disable-next-line
-  }, [queue]);
+  }, [queue, deadline, examResults]);
+  useEffect(() => {
+    if (!isExam || examResults || !queue || !queue.length || !deadline) return;
+    ptSaveExamSession(user, {
+      sig: ptExamCfgSig(cfg),
+      ids: queue.map(t => t.id),
+      answers: answers,
+      idx: idx,
+      deadline: deadline,
+      savedAt: Date.now()
+    });
+  }, [isExam, examResults, queue, answers, idx, deadline, user]);
+  const exitRunner = () => {
+    try {
+      ptClearExamSession(user);
+    } catch (e) {}
+    onExit();
+  };
   async function loadQueue() {
     try {
+      if (isExam) {
+        try {
+          const saved = ptGetExamSession(user);
+          if (saved && saved.sig === ptExamCfgSig(cfg) && saved.deadline && Date.now() < saved.deadline && Array.isArray(saved.ids) && saved.ids.length) {
+            await ptEnsureRemoteBank();
+            const byId = new Map(ptAllTasks().map(t => [String(t.id), t]));
+            const restoredQ = saved.ids.map(id => byId.get(String(id))).filter(Boolean);
+            if (restoredQ.length) {
+              setQueue(restoredQ);
+              setAnswers(saved.answers || {});
+              setIdx(Math.min(Math.max(0, Number(saved.idx) || 0), restoredQ.length - 1));
+              setDeadline(saved.deadline);
+              setTimeLeft(Math.max(0, Math.ceil((saved.deadline - Date.now()) / 1000)));
+              return;
+            }
+          }
+          if (saved) ptClearExamSession(user);
+        } catch (e) {/* восстановление не удалось — обычная загрузка */}
+      }
       // дневной лимит: сначала узнаём остаток бесплатных задач
       let remaining = null;
       try {
@@ -2727,7 +2913,13 @@ function Runner({
         n = remaining;
         showToast(`Бесплатный лимит: сегодня доступно ещё ${remaining} задач`);
       }
-      setQueue(all.slice(0, n));
+      const slicedQueue = all.slice(0, n);
+      setQueue(slicedQueue);
+      if (isExam) {
+        const dl = Date.now() + slicedQueue.length * 180 * 1000;
+        setDeadline(dl);
+        setTimeLeft(slicedQueue.length * 180);
+      }
     } catch (e) {
       setLoadErr('Не удалось загрузить задачи: ' + e.message);
       setQueue([]);
@@ -2777,6 +2969,7 @@ function Runner({
   async function finishExam(auto = false) {
     if (!queue || examResults) return;
     if (!auto && !window.confirm('Завершить экзамен и проверить все ответы?')) return;
+    examFinishingRef.current = true;
     setBusy(true);
     try {
       const items = queue.map(t => ({
@@ -2791,6 +2984,9 @@ function Runner({
           items
         })
       });
+      try {
+        ptClearExamSession(user);
+      } catch (e) {}
       setExamResults(r.results);
       showToast(auto ? 'Время вышло — экзамен завершён автоматически' : 'Экзамен завершён!');
     } catch (e) {
@@ -2810,7 +3006,7 @@ function Runner({
     used: paywall.used,
     limit: paywall.limit,
     onPricing: onPremium,
-    onExit: onExit
+    onExit: exitRunner
   });
   if (loadErr || !queue.length) return /*#__PURE__*/React.createElement("div", {
     className: "max-w-lg mx-auto text-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 mt-10"
@@ -2821,7 +3017,7 @@ function Runner({
   }, "\u041D\u0435\u0442 \u0437\u0430\u0434\u0430\u0447"), /*#__PURE__*/React.createElement("p", {
     className: "text-slate-500 font-medium mt-2"
   }, loadErr), /*#__PURE__*/React.createElement("button", {
-    onClick: onExit,
+    onClick: exitRunner,
     className: "mt-5 bg-indigo-600 text-white font-extrabold px-6 py-3 rounded-2xl"
   }, "\u2190 \u041D\u0430 \u0433\u043B\u0430\u0432\u043D\u0443\u044E"));
 
@@ -2854,7 +3050,7 @@ function Runner({
       onClick: onStats,
       className: "bg-white/15 border border-white/40 font-extrabold px-5 py-3 rounded-2xl active:scale-95 transition"
     }, "\uD83D\uDCCA \u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430"), /*#__PURE__*/React.createElement("button", {
-      onClick: onExit,
+      onClick: exitRunner,
       className: "bg-white/15 border border-white/40 font-extrabold px-5 py-3 rounded-2xl active:scale-95 transition"
     }, "\uD83C\uDFE0 \u0413\u043B\u0430\u0432\u043D\u0430\u044F"))), queue.map((t, i) => {
       const res = examResults.find(r => r.task_id === t.id);
@@ -2890,7 +3086,7 @@ function Runner({
   }, /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap items-center gap-2 sm:gap-3 mb-4"
   }, /*#__PURE__*/React.createElement("button", {
-    onClick: onExit,
+    onClick: exitRunner,
     className: "font-extrabold text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 rounded-2xl hover:border-indigo-400 active:scale-95 transition"
   }, "\u2190 \u0417\u0430\u0434\u0430\u043D\u0438\u044F"), /*#__PURE__*/React.createElement("span", {
     className: `text-xs font-extrabold px-3 py-2 rounded-full ${isExam ? 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300' : 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'}`
@@ -3442,9 +3638,22 @@ function VariantRunner({
         byId[r.task_id] = r;
       });
       let xpGain = 0;
+      const limInfo = ptLimitsInfo(user);
+      const doneTodayStr = new Set([...ptUsedTodaySet(user)].map(String));
+      const seenFresh = new Set();
+      let freshLeft = limInfo.unlimited ? Infinity : Math.max(0, (limInfo.limit || FREE_DAILY_LIMIT_STATIC) - doneTodayStr.size);
       useTasks.forEach(t => {
         try {
-          const rec = ptRecordAttempt(user, t, byId[t.id] ? byId[t.id].answer : '', 'exam', false);
+          const key = String(t.id);
+          const isFresh = !doneTodayStr.has(key) && !seenFresh.has(key);
+          seenFresh.add(key);
+          let overLimit = false;
+          if (isFresh) {
+            if (freshLeft > 0) freshLeft--;else overLimit = true;
+          }
+          const rec = ptRecordAttempt(user, t, byId[t.id] ? byId[t.id].answer : '', 'exam', false, overLimit ? {
+            overLimit: true
+          } : null);
           xpGain += Number(rec.xp_gain || 0);
         } catch (e) {}
       });
@@ -3624,6 +3833,26 @@ function VariantRunner({
     }));
   }
   const answeredCount = tasks.filter(t => isAnswered(t)).length;
+  const trialLim = ptLimitsInfo(user);
+  if (!finished && !trialLim.unlimited && (trialLim.remaining || 0) <= 0) {
+    return /*#__PURE__*/React.createElement("div", {
+      className: "max-w-lg mx-auto text-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 mt-10 fade-up"
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "text-5xl"
+    }, "\uD83D\uDEA7"), /*#__PURE__*/React.createElement("h2", {
+      className: "font-display font-bold text-xl mt-3"
+    }, "\u0414\u043D\u0435\u0432\u043D\u043E\u0439 \u043B\u0438\u043C\u0438\u0442 \u0438\u0441\u0447\u0435\u0440\u043F\u0430\u043D"), /*#__PURE__*/React.createElement("p", {
+      className: "text-slate-500 dark:text-slate-400 font-semibold mt-2 text-sm"
+    }, "\u0411\u0435\u0441\u043F\u043B\u0430\u0442\u043D\u044B\u0439 \u043B\u0438\u043C\u0438\u0442: \u0440\u0435\u0448\u0435\u043D\u043E ", trialLim.used_today, " \u0438\u0437 ", trialLim.limit, " \u0437\u0430\u0434\u0430\u0447 \u0441\u0435\u0433\u043E\u0434\u043D\u044F. \u041F\u0440\u043E\u0431\u043D\u044B\u0435 \u0432\u0430\u0440\u0438\u0430\u043D\u0442\u044B \u0442\u043E\u0436\u0435 \u0440\u0430\u0441\u0445\u043E\u0434\u0443\u044E\u0442 \u0434\u043D\u0435\u0432\u043D\u043E\u0439 \u043B\u0438\u043C\u0438\u0442, \u043F\u043E\u044D\u0442\u043E\u043C\u0443 \u043D\u043E\u0432\u044B\u0439 \u0432\u0430\u0440\u0438\u0430\u043D\u0442 \u043D\u0430\u0447\u043D\u0451\u0442\u0441\u044F \u0437\u0430\u0432\u0442\u0440\u0430 \u0438\u043B\u0438 \u0441 Premium. \u0423\u0436\u0435 \u043D\u0430\u0447\u0430\u0442\u044B\u0439 \u0432\u0430\u0440\u0438\u0430\u043D\u0442 \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D \u2014 \u0435\u0433\u043E \u043C\u043E\u0436\u043D\u043E \u043F\u0440\u043E\u0434\u043E\u043B\u0436\u0438\u0442\u044C \u043F\u043E\u0437\u0436\u0435."), /*#__PURE__*/React.createElement("div", {
+      className: "flex gap-2 justify-center mt-5 flex-wrap"
+    }, /*#__PURE__*/React.createElement("button", {
+      onClick: onExit,
+      className: "bg-indigo-600 text-white font-extrabold px-5 py-3 rounded-2xl active:scale-95 transition"
+    }, "\u2190 \u041A \u0432\u0430\u0440\u0438\u0430\u043D\u0442\u0430\u043C"), /*#__PURE__*/React.createElement("button", {
+      onClick: onStats,
+      className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-extrabold px-5 py-3 rounded-2xl active:scale-95 transition"
+    }, "\u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430")));
+  }
   const lowTime = timeLeft < 300;
   return /*#__PURE__*/React.createElement("div", {
     className: "max-w-4xl mx-auto fade-up"
