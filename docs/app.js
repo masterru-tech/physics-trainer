@@ -322,6 +322,12 @@ function ptSaveUsers(u) {
 }
 function ptPublicUser(u) {
   if (!u) return null;
+  /* актуальные значения из попыток (не нули по умолчанию), fallback — поля профиля */
+  let st = null;
+  try {
+    st = ptComputeXpForAttempts(ptUserAttemptsByKey(ptLbNameKey(u.name)));
+  } catch (e) {}
+  const mx = (stored, computed) => Math.max(+stored || 0, +computed || 0);
   return {
     id: u.id,
     name: u.name,
@@ -329,7 +335,12 @@ function ptPublicUser(u) {
     is_premium: !!u.is_premium,
     free_tasks_used: u.free_tasks_used || 0,
     free_day: u.free_day || '',
-    created_at: u.created_at || ''
+    created_at: u.created_at || '',
+    xp: st ? mx(u.xp, st.xp) : +u.xp || 0,
+    solved: st ? mx(u.solved, st.solved) : +u.solved || 0,
+    correct: st ? mx(u.correct, st.correct) : +u.correct || 0,
+    total_attempts: st ? mx(u.total_attempts, st.total) : +u.total_attempts || 0,
+    accuracy: st && st.total ? st.accuracy : +u.accuracy || 0
   };
 }
 function ptSessions() {
@@ -389,7 +400,7 @@ function ptSyncFreeCounter(name) {
   const row = ptFindUserByName(name);
   if (!row) return;
   const users = ptUsers();
-  const i = users.findIndex(u => u.name === name);
+  const i = users.findIndex(u => String(u.name || '').trim().toLowerCase() === String(name || '').trim().toLowerCase());
   if (i >= 0) {
     users[i].free_tasks_used = ptUsedTodaySet(name).size;
     users[i].free_day = ptToday();
@@ -492,10 +503,23 @@ function ptRecordAttempt(name, task, userAnswer, mode, usedHint) {
     used_hint: usedHint ? 1 : 0,
     created_at: new Date().toISOString()
   };
+  /* XP до этого ответа — чтобы вернуть gain; после записи профиль пересчитывается из всей истории */
+  let xpBefore = 0;
+  try {
+    xpBefore = ptComputeXpForAttempts(ptUserAttemptsByKey(ptLbNameKey(name))).xp;
+  } catch (e) {}
   const map = ptAttemptsMap();
   if (!Array.isArray(map[name])) map[name] = [];
   map[name].push(rec);
   LS.set('pt_attempts', map);
+  try {
+    const st = ptSyncUserProfileStats(name); /* сразу сохраняем xp/solved/correct/total в профиль pt_users_db */
+    rec.xp_total = st ? st.xp : xpBefore;
+    rec.xp_gain = Math.max(0, (st ? st.xp : xpBefore) - xpBefore);
+  } catch (e) {
+    rec.xp_gain = 0;
+    rec.xp_total = xpBefore;
+  }
   ptSyncFreeCounter(name);
   return rec;
 }
@@ -552,27 +576,177 @@ const PT_DEMO_LEADERBOARD = [{
   is_premium: true,
   demo: true
 }];
-function ptNormalizeLbEntry(row, source) {
-  const correct = +row.correct || 0;
-  const total = +row.total || 0;
-  let accuracy = row.accuracy !== undefined && row.accuracy !== null ? +row.accuracy : total ? Math.round(1000 * correct / total) / 10 : 0;
+function ptLbNameKey(name) {
+  return String(name === null || name === undefined ? '' : name).trim().toLowerCase();
+}
+function ptAttemptCorrect(a) {
+  return !!(a && (a.is_correct === 1 || a.is_correct === true || a.is_correct === '1' || a.is_correct === 'true'));
+}
+function ptSortAttempts(attempts) {
+  return (attempts || []).map((a, i) => ({
+    a: a,
+    i: i
+  })).sort((x, y) => {
+    const c = String(x.a.created_at || '').localeCompare(String(y.a.created_at || ''));
+    return c || x.i - y.i;
+  }).map(x => x.a);
+}
+/* Канонический расчёт XP и счётчиков по истории попыток (единый источник правды):
+   +10 верная в тренировке, +20 верная на экзамене, +5 за серию из 3+ верных подряд. */
+function ptComputeXpForAttempts(attempts) {
+  const sorted = ptSortAttempts(attempts || []);
+  let xp = 0,
+    streak = 0,
+    correct = 0;
+  const solvedSet = new Set();
+  sorted.forEach(a => {
+    if (ptAttemptCorrect(a)) {
+      correct++;
+      if (a.task_id !== null && a.task_id !== undefined) solvedSet.add(String(a.task_id));
+      xp += a.mode === 'exam' ? PT_XP_RULES.correct_exam : PT_XP_RULES.correct_training;
+      streak++;
+      if (streak >= PT_XP_RULES.streak_from) xp += PT_XP_RULES.streak_bonus;
+    } else streak = 0;
+  });
+  const total = sorted.length;
   return {
-    name: String(row.name || 'Пользователь'),
+    xp: xp,
+    correct: correct,
+    solved: solvedSet.size,
+    total: total,
+    accuracy: total ? Math.round(1000 * correct / total) / 10 : 0,
+    streak: streak
+  };
+}
+/* Попытки пользователя из всех ключей хранилища, совпадающих без учёта регистра/пробелов */
+function ptUserAttemptsByKey(key) {
+  const map = ptAttemptsMap();
+  const out = [];
+  Object.keys(map).forEach(name => {
+    if (ptLbNameKey(name) === key && Array.isArray(map[name])) map[name].forEach(a => out.push(a));
+  });
+  return out;
+}
+/* Пересчёт и сохранение статистики/XP в профиль пользователя (pt_users_db) — используется и как миграция */
+function ptSyncUserProfileStats(name) {
+  const users = ptUsers();
+  const i = users.findIndex(u => ptLbNameKey(u.name) === ptLbNameKey(name));
+  if (i < 0) return null;
+  const st = ptComputeXpForAttempts(ptUserAttemptsByKey(ptLbNameKey(name)));
+  users[i].xp = st.xp;
+  users[i].solved = st.solved;
+  users[i].correct = st.correct;
+  users[i].total_attempts = st.total;
+  users[i].accuracy = st.accuracy;
+  ptSaveUsers(users);
+  return st;
+}
+/* Миграция при загрузке: XP уже решённых задач начисляется из истории попыток (у 5 верных тренировочных — минимум 50 XP) */
+function ptMigrateUserXp() {
+  ptUsers().forEach(u => {
+    try {
+      ptSyncUserProfileStats(u.name);
+    } catch (e) {}
+  });
+}
+function ptNormalizeLbEntry(row, source) {
+  row = row || {};
+  const num = (...vals) => {
+    for (const v of vals) {
+      if (v !== undefined && v !== null && v !== '') {
+        const n = +v;
+        if (isFinite(n)) return n;
+      }
+    }
+    return 0;
+  };
+  const correct = num(row.correct, row.correct_attempts, row.correct_count, row.correctAnswers);
+  const total = num(row.total, row.total_attempts, row.attempts, row.totalAttempts);
+  let solved = num(row.solved, row.unique_solved, row.solved_count, row.mastered, row.uniqueSolved);
+  if (row.solved === undefined && row.unique_solved === undefined && row.solved_count === undefined && row.mastered === undefined && correct) solved = correct;
+  const xp = num(row.xp, row.points, row.score, row.XP);
+  let accuracy = num(row.accuracy, row.percent);
+  if (total) accuracy = Math.round(1000 * correct / total) / 10;else if (!accuracy && correct) accuracy = 0;
+  return {
+    name: String(row.name || row.username || row.user || 'Пользователь'),
     role: row.role || 'student',
-    solved: +row.solved || 0,
+    solved: solved,
     correct: correct,
     total: total,
     accuracy: accuracy,
-    xp: +row.xp || 0,
-    is_premium: !!(row.is_premium || row.isPremium),
+    xp: xp,
+    is_premium: !!(row.is_premium || row.isPremium || row.premium),
     source: source || 'remote',
     demo: !!row.demo
   };
 }
+/* Строка лидерборда из объекта статистики формата /api/stats
+   (unique_solved/mastered, correct_attempts, total_attempts, percent) или алиасов solved/correct/total/accuracy */
+function ptLbEntryFromStats(name, stats, userRow) {
+  stats = stats || {};
+  const row = {
+    name: name,
+    role: (userRow ? userRow.role : '') || stats.role || 'student',
+    solved: stats.unique_solved !== undefined ? stats.unique_solved : stats.solved !== undefined ? stats.solved : stats.mastered,
+    correct: stats.correct_attempts !== undefined ? stats.correct_attempts : stats.correct,
+    total: stats.total_attempts !== undefined ? stats.total_attempts : stats.total,
+    accuracy: stats.percent !== undefined ? stats.percent : stats.accuracy,
+    xp: stats.xp !== undefined ? stats.xp : userRow && userRow.xp !== undefined ? userRow.xp : 0,
+    is_premium: userRow ? !!userRow.is_premium : !!stats.is_premium
+  };
+  return ptNormalizeLbEntry(row, 'local');
+}
+function ptLbSort(entries) {
+  return (entries || []).slice().sort((a, b) => b.xp - a.xp || b.accuracy - a.accuracy || b.correct - a.correct || String(a.name).localeCompare(String(b.name)));
+}
+/* Объединение remote + local: локальная свежая статистика НЕ теряется из-за устаревшей remote-строки
+   (раньше побеждал remote, из-за чего у Леонида показывались нули при верной локальной статистике) */
+function ptMergeLbEntry(remoteEntry, localEntry) {
+  if (!remoteEntry) return {
+    ...localEntry
+  };
+  if (!localEntry) return {
+    ...remoteEntry
+  };
+  const solved = Math.max(+remoteEntry.solved || 0, +localEntry.solved || 0);
+  const correct = Math.max(+remoteEntry.correct || 0, +localEntry.correct || 0);
+  const total = Math.max(+remoteEntry.total || 0, +localEntry.total || 0);
+  const xp = Math.max(+remoteEntry.xp || 0, +localEntry.xp || 0);
+  const accuracy = total ? Math.round(1000 * correct / total) / 10 : Math.max(+remoteEntry.accuracy || 0, +localEntry.accuracy || 0);
+  return {
+    ...remoteEntry,
+    name: localEntry.name || remoteEntry.name,
+    role: remoteEntry.role === 'admin' || localEntry.role === 'admin' ? 'admin' : localEntry.role || remoteEntry.role || 'student',
+    solved: solved,
+    correct: correct,
+    total: total,
+    xp: xp,
+    accuracy: accuracy,
+    is_premium: !!(remoteEntry.is_premium || localEntry.is_premium),
+    source: 'merged',
+    demo: false,
+    _key: localEntry._key || remoteEntry._key
+  };
+}
+function ptMergeLbEntries(remoteEntries, localEntries) {
+  const byKey = new Map();
+  (remoteEntries || []).forEach(e => {
+    const k = ptLbNameKey(e.name);
+    if (k) byKey.set(k, ptNormalizeLbEntry(e, 'remote'));
+  });
+  (localEntries || []).forEach(e => {
+    const k = ptLbNameKey(e.name);
+    if (!k) return;
+    const norm = ptNormalizeLbEntry(e, 'local');
+    norm._key = e._key;
+    byKey.set(k, byKey.has(k) ? ptMergeLbEntry(byKey.get(k), norm) : norm);
+  });
+  return ptLbSort([...byKey.values()]);
+}
 function ptComputeLocalLeaderboard() {
   const users = ptUsers();
   const attemptsMap = ptAttemptsMap();
-  const groups = new Map(); // key -> {name,_key,attempts}
+  const groups = new Map(); // нормализованный ключ -> {name,_key,attempts}
   const ensure = (key, display) => {
     if (!groups.has(key)) groups.set(key, {
       _key: key,
@@ -581,43 +755,42 @@ function ptComputeLocalLeaderboard() {
     });
     return groups.get(key);
   };
-  users.forEach(u => ensure(u.name, u.name));
+  const userByKey = new Map();
+  users.forEach(u => {
+    userByKey.set(ptLbNameKey(u.name), u);
+    ensure(ptLbNameKey(u.name), u.name);
+  });
   Object.keys(attemptsMap).forEach(name => {
-    const key = name.startsWith('anon-') ? '__guest' : name;
-    const g = ensure(key, key === '__guest' ? 'Гость' : name);
+    const nk = ptLbNameKey(name);
+    const registered = userByKey.get(nk) || null;
+    const isGuestKey = nk.startsWith('anon-') || nk === 'guest';
+    const key = !registered && isGuestKey ? '__guest' : nk;
+    const g = ensure(key, key === '__guest' ? 'Гость' : registered ? registered.name : String(name).trim());
+    if (registered) g.name = registered.name;
     (attemptsMap[name] || []).forEach(a => g.attempts.push(a));
   });
   const out = [];
   groups.forEach(g => {
-    const attempts = g.attempts.slice().sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
-    let xp = 0,
-      streak = 0;
-    attempts.forEach(a => {
-      if (a.is_correct) {
-        xp += a.mode === 'exam' ? PT_XP_RULES.correct_exam : PT_XP_RULES.correct_training;
-        streak++;
-        if (streak >= PT_XP_RULES.streak_from) xp += PT_XP_RULES.streak_bonus;
-      } else streak = 0;
-    });
-    const correct = attempts.filter(a => a.is_correct).length;
-    const solved = new Set(attempts.filter(a => a.is_correct).map(a => a.task_id)).size;
-    const row = g._key === '__guest' ? null : ptFindUserByName(g._key);
-    out.push({
-      name: g.name,
-      _key: g._key,
-      role: row ? row.role || 'student' : 'student',
-      solved: solved,
-      correct: correct,
-      total: attempts.length,
-      accuracy: attempts.length ? Math.round(1000 * correct / attempts.length) / 10 : 0,
-      xp: xp,
-      is_premium: row ? !!row.is_premium : false,
-      source: 'local',
-      demo: false
-    });
+    const userRow = g._key === '__guest' ? null : userByKey.get(g._key) || null;
+    const st = ptComputeXpForAttempts(g.attempts);
+    const entry = ptLbEntryFromStats(g.name, {
+      unique_solved: st.solved,
+      correct_attempts: st.correct,
+      total_attempts: st.total,
+      percent: st.accuracy,
+      xp: st.xp
+    }, userRow);
+    entry._key = g._key;
+    entry.source = 'local';
+    entry.demo = false;
+    out.push(entry);
   });
   return out;
 }
+/* миграция XP при загрузке страницы: доначисляем из уже сохранённых попыток */
+try {
+  ptMigrateUserXp();
+} catch (e) {}
 let ptLbRemoteCache = {
   at: 0,
   result: null
@@ -734,14 +907,14 @@ function ptLbCanPush(mode) {
 async function ptPushLeaderboardEntries(entries) {
   const cfg = ptSyncConfig();
   const mode = cfg.mode || 'local';
-  const rows = entries.filter(e => !e.demo).map(e => ({
+  const rows = (entries || []).filter(e => !e.demo).map(e => ptNormalizeLbEntry(e, 'local')).filter(e => e.total > 0 || e.xp > 0 || e.correct > 0).map(e => ({
     name: e.name,
     role: e.role || 'student',
-    solved: e.solved || 0,
-    correct: e.correct || 0,
-    total: e.total || 0,
-    accuracy: e.accuracy || 0,
-    xp: e.xp || 0,
+    solved: +e.solved || 0,
+    correct: +e.correct || 0,
+    total: +e.total || 0,
+    accuracy: +e.accuracy || 0,
+    xp: +e.xp || 0,
     is_premium: !!e.is_premium
   }));
   if (mode === 'github') {
@@ -800,31 +973,28 @@ async function ptPushLeaderboardEntries(entries) {
   throw new Error('Синхронизация выключена: режим local (см. docs/config.js)');
 }
 async function ptGetLeaderboard(force) {
+  try {
+    ptMigrateUserXp();
+  } catch (e) {}
   const local = ptComputeLocalLeaderboard();
   const remoteRes = await ptFetchRemoteLeaderboard(force);
   const mode = remoteRes.mode || ptSyncConfig().mode || 'local';
   const remote = remoteRes.ok ? remoteRes.entries || [] : [];
-  const byName = new Map();
-  const keyOf = e => String(e.name || '').trim().toLowerCase();
-  remote.forEach(e => byName.set(keyOf(e), {
-    ...e
-  }));
-  local.forEach(e => {
-    const k = keyOf(e);
-    if (!byName.has(k)) byName.set(k, {
-      ...e
-    });
-  });
+  let entries = ptMergeLbEntries(remote, local);
   if (!remoteRes.ok) {
+    const have = new Set(entries.map(e => ptLbNameKey(e.name)));
     PT_DEMO_LEADERBOARD.forEach(d => {
-      const k = keyOf(d);
-      if (!byName.has(k)) byName.set(k, {
-        ...ptNormalizeLbEntry(d, 'demo'),
-        demo: true
-      });
+      const k = ptLbNameKey(d.name);
+      if (!have.has(k)) {
+        entries.push({
+          ...ptNormalizeLbEntry(d, 'demo'),
+          demo: true
+        });
+        have.add(k);
+      }
     });
+    entries = ptLbSort(entries);
   }
-  const entries = [...byName.values()].sort((a, b) => b.xp - a.xp || b.accuracy - a.accuracy || b.correct - a.correct || String(a.name).localeCompare(String(b.name)));
   return {
     mode: mode,
     status: remoteRes.ok ? 'online' : remoteRes.attempted ? 'error' : 'local',
@@ -1120,7 +1290,10 @@ const api = async (path, opts = {}) => {
       correct_answer: corr,
       correct_options: corr,
       task_type: taskTypeOf(task),
-      unit: task.unit || ''
+      unit: task.unit || '',
+      xp_gain: rec.xp_gain || 0,
+      xp: rec.xp_total || 0,
+      xp_total: rec.xp_total || 0
     };
     if ((body.mode || 'training') === 'training') {
       resp.solution = task.solution || '';
@@ -1147,7 +1320,10 @@ const api = async (path, opts = {}) => {
         task_type: taskTypeOf(task),
         solution: task.solution || '',
         hint: task.hint || '',
-        unit: task.unit || ''
+        unit: task.unit || '',
+        xp_gain: rec.xp_gain || 0,
+        xp: rec.xp_total || 0,
+        xp_total: rec.xp_total || 0
       });
     });
     return {
@@ -1182,6 +1358,7 @@ const api = async (path, opts = {}) => {
       ...a
     }));
     const row = ptFindUserByName(name);
+    const xpStats = ptComputeXpForAttempts(attempts);
     return {
       user: name,
       total_attempts: total,
@@ -1189,6 +1366,11 @@ const api = async (path, opts = {}) => {
       percent: total ? Math.round(1000 * corrN / total) / 10 : 0,
       unique_solved: uniq,
       mastered: mastered,
+      solved: uniq,
+      correct: corrN,
+      total: total,
+      accuracy: total ? Math.round(1000 * corrN / total) / 10 : 0,
+      xp: xpStats.xp,
       per_section: per,
       history: hist,
       limits: ptLimitsInfo(name),
@@ -1200,6 +1382,9 @@ const api = async (path, opts = {}) => {
     const map = ptAttemptsMap();
     map[name] = [];
     LS.set('pt_attempts', map);
+    try {
+      ptSyncUserProfileStats(name);
+    } catch (e) {}
     ptSyncFreeCounter(name);
     return {
       ok: true
@@ -1332,24 +1517,23 @@ const api = async (path, opts = {}) => {
     return await ptGetLeaderboard(q.get('force') === '1');
   }
   if (pathname === '/api/leaderboard/push' && method === 'POST') {
-    const lb = await ptGetLeaderboard(true);
+    try {
+      ptMigrateUserXp();
+    } catch (e) {}
     const remoteRes = await ptFetchRemoteLeaderboard(true);
     const remoteEntries = remoteRes.ok ? remoteRes.entries || [] : [];
-    const byName = new Map();
-    remoteEntries.forEach(e => byName.set(String(e.name).trim().toLowerCase(), e));
-    ptComputeLocalLeaderboard().forEach(e => {
-      const k = String(e.name).trim().toLowerCase();
-      if (!byName.has(k)) byName.set(k, e);
-    });
+    const merged = ptMergeLbEntries(remoteEntries, ptComputeLocalLeaderboard());
     try {
-      const r = await ptPushLeaderboardEntries([...byName.values()]);
+      const r = await ptPushLeaderboardEntries(merged);
       ptLbRemoteCache = {
         at: 0,
         result: null
       };
       return {
         ok: true,
-        message: r.message
+        message: r.message,
+        entries: merged.filter(e => !e.demo),
+        xp_rules: PT_XP_RULES
       };
     } catch (e) {
       fail(502, {
@@ -1471,7 +1655,10 @@ function App() {
     try {
       ptLoadGithubPat();
     } catch (e) {}
-  }, []); /* при инициализации страницы подгружаем/мигрируем PAT в pt_github_pat */
+    try {
+      ptMigrateUserXp();
+    } catch (e) {}
+  }, []); /* при инициализации: PAT + миграция XP из попыток */
   useEffect(() => {
     loadAll();
   }, []);
@@ -2197,6 +2384,7 @@ function Runner({
   /* --- exam results screen --- */
   if (isExam && examResults) {
     const correctCount = examResults.filter(r => r.correct).length;
+    const examXp = examResults.reduce((s, r) => s + (+r.xp_gain || 0), 0);
     const pct = Math.round(100 * correctCount / queue.length);
     const mark = pct >= 80 ? '5' : pct >= 60 ? '4' : pct >= 40 ? '3' : '2';
     return /*#__PURE__*/React.createElement("div", {
@@ -2213,7 +2401,7 @@ function Runner({
       className: "font-bold mt-2 text-white/85"
     }, pct, "% \u0432\u0435\u0440\u043D\u044B\u0445 \u043E\u0442\u0432\u0435\u0442\u043E\u0432 \xB7 \u043F\u0440\u0435\u0434\u0432\u0430\u0440\u0438\u0442\u0435\u043B\u044C\u043D\u0430\u044F \u043E\u0442\u043C\u0435\u0442\u043A\u0430: ", /*#__PURE__*/React.createElement("b", {
       className: "text-2xl"
-    }, mark)), /*#__PURE__*/React.createElement("div", {
+    }, mark), examXp > 0 ? ' · +' + examXp + ' XP' : ''), /*#__PURE__*/React.createElement("div", {
       className: "flex justify-center gap-3 mt-6 flex-wrap"
     }, /*#__PURE__*/React.createElement("button", {
       onClick: () => onRestart && onRestart(),
@@ -2408,7 +2596,9 @@ function Runner({
     className: `mt-5 rounded-3xl p-5 border-2 pop-in ${result.correct ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800' : 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800'}`
   }, /*#__PURE__*/React.createElement("div", {
     className: "font-display font-bold text-lg"
-  }, result.correct ? '🎉 Верно!' : '❌ Неверно'), /*#__PURE__*/React.createElement("p", {
+  }, result.correct ? '🎉 Верно!' : '❌ Неверно', result.correct && result.xp_gain ? /*#__PURE__*/React.createElement("span", {
+    className: "ml-2 text-sm font-extrabold bg-amber-400/90 text-slate-900 px-2.5 py-1 rounded-full align-middle"
+  }, "+", result.xp_gain, " XP") : null), /*#__PURE__*/React.createElement("p", {
     className: "font-semibold mt-1 text-sm sm:text-base"
   }, "\u041F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u044B\u0439 \u043E\u0442\u0432\u0435\u0442: ", /*#__PURE__*/React.createElement("b", {
     className: "text-indigo-700 dark:text-indigo-300"
@@ -2658,7 +2848,7 @@ function useLeaderboardData() {
     };
   }, [tick]);
   const reload = () => setTick(t => t + 1);
-  return [data, reload];
+  return [data, reload, setData];
 }
 function LeaderboardTeaser({
   onOpenLeaders
@@ -2707,7 +2897,7 @@ function LeadersView({
   showToast,
   goHome
 }) {
-  const [data, reload] = useLeaderboardData();
+  const [data, reload, setData] = useLeaderboardData();
   const [busy, setBusy] = useState(false);
   const push = async () => {
     setBusy(true);
@@ -2718,6 +2908,11 @@ function LeadersView({
         body: JSON.stringify({})
       });
       showToast(r.message || 'Лидерборд отправлен в общий банк');
+      if (r && Array.isArray(r.entries) && r.entries.length) setData(prev => prev ? {
+        ...prev,
+        entries: r.entries,
+        status: 'online'
+      } : prev); /* таблица обновляется сразу после синхронизации */
       reload();
     } catch (ex) {
       showToast(ex.message);
