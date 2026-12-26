@@ -431,8 +431,53 @@ def variant_type(number, v):
 def norm_q(q):
     return re.sub(r"\s+", " ", str(q or "").strip().lower())
 
+def _first_number(text):
+    m = re.search(r"[-+]?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?", str(text or ""))
+    if not m:
+        return None
+    try:
+        return float(f"{float(m.group(0).replace(',', '.')):.10g}")
+    except ValueError:
+        return None
+
+def _correct_indexes(t):
+    raw = str(t.get("correct_options") if t.get("correct_options") not in (None, "") else (t.get("answer") or "")).strip().upper()
+    compact = re.sub(r"[\s,;]+", "", raw)
+    if compact and re.fullmatch(r"[A-E]+", compact) and not re.search(r"\d", raw):
+        mp = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5}
+        return [mp[ch] for ch in compact]
+    out = []
+    for part in re.split(r"[,\s;]+", raw):
+        if part.isdigit():
+            out.append(int(part))
+    return out
+
+def _answer_key(t):
+    """Семантический ключ ответа: одна и та же расчётная задача не пройдёт
+    повторно в виде numeric или single_choice с переставленными дистракторами."""
+    tt = t.get("task_type")
+    opts = t.get("options") or []
+    if tt == N_:
+        val = _first_number(t.get("correct_options"))
+        return ("num", val) if val is not None else ("raw", str(t.get("correct_options")))
+    idxs = _correct_indexes(t)
+    texts = []
+    for i in idxs:
+        if 1 <= i <= len(opts):
+            texts.append(re.sub(r"\s+", " ", str(opts[i - 1]).strip().lower()))
+    if tt == S_:
+        if len(texts) == 1:
+            val = _first_number(texts[0])
+            # для расчётных single_choice ключ — числовое значение правильного варианта;
+            # для утверждений с числами это тоже отсекает полные смысловые повторы
+            return ("num", val) if val is not None else ("text", texts[0])
+        return ("idx", tuple(idxs))
+    if tt == M_:
+        return ("texts", tuple(sorted(texts))) if texts else ("idx", tuple(idxs))
+    return ("raw", str(t.get("correct_options")))
+
 def sig(t):
-    return (norm_q(t.get("question")), tuple(t.get("options") or []), str(t.get("correct_options")))
+    return (norm_q(t.get("question")), _answer_key(t))
 
 def load_existing():
     base_sigs, base_qs = set(), set()
@@ -455,12 +500,13 @@ def generate_variant(v, used_sigs, used_qs):
     """v — 1-based. used_* содержат чужие задачи (не этот вариант)."""
     rng = random.Random(910000 + v * 1000)
     tasks = []
+    local_qs = set()
     for number in range(1, 31):
         section_id = EXAM_SECTION[number]
         diff = GB.difficulty_plan(number, (number + v) % 10)
         ttype = variant_type(number, v - 1)
         made = None
-        for _attempt in range(400):
+        for _attempt in range(1500):
             if ttype == M_:
                 cand = render_multi2(rng, section_id, diff)
                 if cand is None:
@@ -479,6 +525,8 @@ def generate_variant(v, used_sigs, used_qs):
             key = sig(cand)
             if key in used_sigs:
                 continue
+            if norm_q(cand["question"]) in local_qs:
+                continue
             if cand["task_type"] == N_ and norm_q(cand["question"]) in used_qs:
                 continue
             made = cand
@@ -486,6 +534,7 @@ def generate_variant(v, used_sigs, used_qs):
         assert made is not None, f"вариант {v} задание {number}: не удалось сгенерировать уникальную задачу"
         used_sigs.add(sig(made))
         used_qs.add(norm_q(made["question"]))
+        local_qs.add(norm_q(made["question"]))
         made["exam_number"] = number
         tasks.append(made)
     return tasks

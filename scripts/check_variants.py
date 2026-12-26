@@ -36,8 +36,51 @@ def err(msg):
 def norm_q(q):
     return re.sub(r"\s+", " ", str(q or "").strip().lower())
 
+def _first_number(text):
+    m = re.search(r"[-+]?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?", str(text or ""))
+    if not m:
+        return None
+    try:
+        return float(f"{float(m.group(0).replace(',', '.')):.10g}")
+    except ValueError:
+        return None
+
+def _correct_indexes(t):
+    raw = str(t.get("correct_options") if t.get("correct_options") not in (None, "") else (t.get("answer") or "")).strip().upper()
+    compact = re.sub(r"[\s,;]+", "", raw)
+    if compact and re.fullmatch(r"[A-E]+", compact) and not re.search(r"\d", raw):
+        mp = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5}
+        return [mp[ch] for ch in compact]
+    out = []
+    for part in re.split(r"[,\s;]+", raw):
+        if part.isdigit():
+            out.append(int(part))
+    return out
+
+def _answer_key(t):
+    tt = t.get("task_type")
+    opts = t.get("options") or []
+    if tt == "numeric":
+        val = _first_number(t.get("correct_options"))
+        return ("num", val) if val is not None else ("raw", str(t.get("correct_options")))
+    idxs = _correct_indexes(t)
+    texts = []
+    for i in idxs:
+        if 1 <= i <= len(opts):
+            texts.append(re.sub(r"\s+", " ", str(opts[i - 1]).strip().lower()))
+    if tt == "single_choice":
+        if len(texts) == 1:
+            val = _first_number(texts[0])
+            return ("num", val) if val is not None else ("text", texts[0])
+        return ("idx", tuple(idxs))
+    if tt == "multi_choice":
+        return ("texts", tuple(sorted(texts))) if texts else ("idx", tuple(idxs))
+    return ("raw", str(t.get("correct_options")))
+
 def sig(t):
-    return (norm_q(t.get("question")), tuple(t.get("options") or []), str(t.get("correct_options")))
+    """Семантическая сигнатура: вопрос + правильный ответ (значение/тексты),
+    без учёта порядка и набора дистракторов."""
+    return (norm_q(t.get("question")), _answer_key(t))
 
 def check_task(t, where):
     tid = t.get("id", "?")
@@ -164,15 +207,20 @@ def main():
         entry = next((e for e in index_entries if e.get("id") == vid), None)
         if entry and entry.get("file") != files[vid]:
             err(f"index.json: вариант {vid} ссылается на {entry.get('file')}, а файл {files[vid]}")
+        seen_questions = {}
         for t in tasks:
             total_tasks += 1
             check_task(t, files[vid])
+            q_norm = norm_q(t.get("question"))
+            if q_norm in seen_questions:
+                err(f"{files[vid]} id={t.get('id')}: тот же вопрос уже встречается в этом варианте (id={seen_questions[q_norm]})")
+            seen_questions[q_norm] = t.get("id")
             s = sig(t)
             if s in all_sigs:
-                err(f"дубль сигнатуры (вопрос+варианты+ответ): {files[vid]} id={t.get('id')} и вариант {all_sigs[s]}")
+                err(f"семантический дубль (вопрос+правильный ответ): {files[vid]} id={t.get('id')} и вариант {all_sigs[s]}")
             all_sigs[s] = vid
             if s in base_sigs:
-                err(f"{files[vid]} id={t.get('id')}: задача дублирует существующий банк (docs/tasks.json)")
+                err(f"{files[vid]} id={t.get('id')}: семантически дублирует существующий банк (docs/tasks.json)")
             if t.get("id") in all_ids:
                 err(f"дубль id {t.get('id')}: {files[vid]} и {all_ids[t.get('id')]}")
             all_ids[t.get("id")] = files[vid]
