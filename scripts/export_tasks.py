@@ -74,6 +74,8 @@ def main():
     import glob as _glob
     extra = []
     for path in sorted(_glob.glob(os.path.join(OUT_DIR, "data", "tasks_*.json"))):
+        if os.path.basename(path).startswith("tasks_batch_"):
+            continue  # партии расширенного банка: лениво подгружаются загрузчиком, в data.js не встраиваются
         try:
             payload = json.load(open(path, encoding="utf-8"))
             rows = payload["tasks"] if isinstance(payload, dict) else payload
