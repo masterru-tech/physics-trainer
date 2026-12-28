@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Политика конфиденциальности — Тренажёр по физике ЕГЭ</title>
+<meta name="description" content="Политика конфиденциальности тренажёра по физике ЕГЭ: какие данные собираются (имя пользователя, хэш пароля, история ответов), как используются cookie, права пользователя." />
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+tailwind.config = {
+  darkMode: 'class',
+  theme: { extend: {
+    fontFamily: { sans: ['Manrope','system-ui','sans-serif'], display: ['Unbounded','Manrope','sans-serif'] },
+    boxShadow: { soft: '0 10px 40px -12px rgba(79,70,229,.25)' }
+  }}
+}
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Unbounded:wght@500;700;900&display=swap" rel="stylesheet">
+<style>html{scroll-behavior:smooth}body{font-family:'Manrope',system-ui,sans-serif}</style>
+</head>
+<body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 antialiased">
+<div class="min-h-screen flex flex-col">
+  <header class="sticky top-0 z-40 backdrop-blur bg-white/80 dark:bg-slate-950/80 border-b border-slate-200 dark:border-slate-800">
+    <div class="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center gap-3">
+      <a href="/" class="flex items-center gap-2.5 font-display font-bold text-[15px] sm:text-base">
+        <span class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white grid place-items-center text-lg shadow-soft">⚛</span>
+        <span class="leading-tight text-left">Тренажёр<br class="sm:hidden"/> <span class="text-indigo-600 dark:text-indigo-400">по физике ЕГЭ</span></span>
+      </a>
+      <nav class="ml-auto flex items-center gap-1 sm:gap-2 text-xs sm:text-sm font-bold">
+        <a href="/" class="px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300">Задания</a>
+        <a href="/about" class="px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300">О проекте</a>
+        <a href="/contacts" class="px-3 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300">Контакты</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-10">
+    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 sm:p-8 space-y-5">
+      <div>
+        <h1 class="font-display font-black text-2xl sm:text-3xl">Политика конфиденциальности</h1>
+        <p class="text-slate-500 dark:text-slate-400 font-semibold mt-2">Дата публикации: 28 декабря 2026 г. Документ описывает, какие данные обрабатывает тренажёр по физике ЕГЭ и зачем.</p>
+      </div>
+
+      <section class="space-y-2">
+        <h2 class="font-display font-bold text-lg">1. Какие данные мы собираем</h2>
+        <ul class="list-disc pl-6 font-medium text-slate-700 dark:text-slate-200 space-y-1">
+          <li><b>Имя пользователя</b>, указанное вами при регистрации (оно отображается в общем рейтинге сайта).</li>
+          <li><b>Хэш пароля</b> — сам пароль не хранится и не передаётся третьим лицам.</li>
+          <li><b>История учебных попыток</b>: какой ответ вы дали, верный он или нет, режим (тренировка/экзамен/вариант), время прохождения.</li>
+          <li><b>Итоговые показатели</b>: XP, число решённых задач, точность — на их основе строится личный кабинет и рейтинг.</li>
+        </ul>
+        <p class="font-medium text-slate-700 dark:text-slate-200">Мы не собираем платёжные данные: оплаты на сайте нет, подписка Premium оформляется в демо-режиме и не требует реквизитов карты.</p>
+      </section>
+
+      <section class="space-y-2">
+        <h2 class="font-display font-bold text-lg">2. Файлы cookie и локальное хранилище</h2>
+        <ul class="list-disc pl-6 font-medium text-slate-700 dark:text-slate-200 space-y-1">
+          <li><b>Cookie сессии</b> <code>pt_token</code> (HttpOnly, срок 30 дней) — чтобы вы оставались вошедшими в аккаунт.</li>
+          <li>В localStorage браузера могут храниться настройки интерфейса (тёмная тема) и черновики ответов варианта — эти данные не покидают ваше устройство и нужны для восстановления незаконченного варианта после перезагрузки страницы.</li>
+        </ul>
+      </section>
+
+      <section class="space-y-2">
+        <h2 class="font-display font-bold text-lg">3. Зачем нужны данные</h2>
+        <p class="font-medium text-slate-700 dark:text-slate-200">Исключительно для работы сервиса: проверки ответов, расчёта XP и дневных лимитов на сервере, ведения статистики и публичного рейтинга. Имя пользователя видно другим посетителям в рейтинге — не используйте в качестве ника персональные данные, которые не хотите раскрывать.</p>
+      </section>
+
+      <section class="space-y-2">
+        <h2 class="font-display font-bold text-lg">4. Передача третьим лицам</h2>
+        <p class="font-medium text-slate-700 dark:text-slate-200">Данные не продаются и не передаются для рекламы. Доступ к базе данных есть только у администратора проекта. Статистика сервиса (без паролей и персональных данных) может использоваться для улучшения качества заданий.</p>
+      </section>
+
+      <section class="space-y-2">
+        <h2 class="font-display font-bold text-lg">5. Ваши права</h2>
+        <p class="font-medium text-slate-700 dark:text-slate-200">Вы можете в любой момент попросить удалить ваш аккаунт вместе со всей историей попыток. Для этого напишите через страницу «Контакты» (GitHub Issues проекта) с вашего ника — удаление выполняется администратором вручную. Вы также можете сбросить свою статистику в личном кабинете.</p>
+      </section>
+
+      <section class="space-y-2">
+        <h2 class="font-display font-bold text-lg">6. Изменения политики</h2>
+        <p class="font-medium text-slate-700 dark:text-slate-200">При существенных изменениях этот документ будет обновлён на этой же странице с новой датой публикации.</p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="border-t border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-500 dark:text-slate-400 px-4">
+    Тренажёр по физике ЕГЭ · 744 задачи в банке · 15 пробных вариантов (390 заданий) · бесплатно 10 задач в день
+    <nav class="mt-3 flex flex-wrap justify-center gap-x-4 gap-y-1 font-bold">
+      <a href="/about" class="hover:text-indigo-600 dark:hover:text-indigo-400">О проекте</a>
+      <a href="/privacy" class="hover:text-indigo-600 dark:hover:text-indigo-400">Политика конфиденциальности</a>
+      <a href="/terms" class="hover:text-indigo-600 dark:hover:text-indigo-400">Пользовательское соглашение</a>
+      <a href="/contacts" class="hover:text-indigo-600 dark:hover:text-indigo-400">Контакты</a>
+    </nav>
+  </footer>
+</div>
+</body>
+</html>

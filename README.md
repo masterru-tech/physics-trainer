@@ -159,34 +159,41 @@ python3 -m http.server 8000 --directory docs
 (при очистке localStorage сбросятся), а правильные ответы физически лежат в `data.js`
 — это неизбежно для клиентской проверки без сервера.
 
-## 🗃 Серверная версия (`server/`, сохранена для возврата к Flask)
+## 🗃 Серверная версия (`server/`, основная full-stack версия)
 
-Прежняя fullstack-версия сознательно сохранена в папке [`server/`](server/):
-Flask + SQLite API, авторизация с настоящими токенами и PBKDF2, серверные лимиты
-и подготовка к платёжной подписке. Чтобы снова поднять её:
+Основная версия приложения — full-stack в папке [`server/`](server/):
+Flask + SQLAlchemy (PostgreSQL через `DATABASE_URL`, локально — SQLite),
+серверная авторизация по cookie-сессии (HttpOnly) и Bearer-токену, хэширование
+паролей werkzeug (PBKDF2/scrypt), серверные проверки ответов, XP и дневные
+лимиты, серверный лидерборд и проверка пробных вариантов с частичными баллами.
+Роли (admin/student) хранятся только в БД: первый зарегистрированный
+пользователь или пользователь из `ADMIN_USERNAME` становится администратором.
+Чтобы поднять её:
 
 ```bash
 cd server
 pip install -r requirements.txt   # Flask + gunicorn
 python app.py                     # http://localhost:5000 (порт — из $PORT)
-# или прод: gunicorn app:app     (см. server/Procfile, server/render.yaml)
+# или прод: gunicorn app:app  (см. Procfile/Dockerfile в корне, server/render.yaml)
 ```
 
-При первом старте `server/physics.db` создаётся и наполняется автоматически
-(744 задачи из `docs/tasks.json`; загрузчик — `server/seed_data.py`). Актуальная статическая версия
+При первом старте таблицы создаются и наполняются автоматически: разделы,
+744 задачи из `docs/tasks.json` и 15 пробных вариантов (390 заданий);
+загрузчик — `server/seed_data.py`, переменные окружения — см. `.env.example`.
+Статическая версия (fallback для GitHub Pages, если сервер недоступен)
 генерируется из `docs/tasks.json` скриптом `scripts/export_tasks.py`
 (744 задачи в `tasks.json` и секционных файлах; проверка — `scripts/check_tasks.py`). Пробные варианты лежат отдельно
 в `docs/data/variants/` и в общий банк `data.js` не входят (проверка —
 `scripts/check_variants.py`).
 
-## Функционал (обе версии)
+## Функционал
 
 - 5 разделов × задания ЕГЭ 1–26; выбор номера, раздела или всего подряд;
   фильтры по сложности и случайному порядку.
 - Типы: `numeric`, `single_choice` (радио-кнопки), `multi_choice` (чекбоксы).
 - Режимы «Тренировка» (подсказка + проверка сразу + решение) и «Экзамен» (таймер,
   разбор в конце, отметка).
-- «Пробные ЕГЭ»: 15 полных вариантов по 30 заданий, «вариант недели» с ротацией по
+- «Пробные ЕГЭ»: 15 полных вариантов по 26 заданий, «вариант недели» с ротацией по
   ISO-неделе, таймер 235 минут, пауза, карта ответов, автосохранение и разбор по темам.
 - Статистика по профилю: точность, решённые задачи, разбивка по разделам, история.
 - Тарифы на странице `/pricing`; в серверной версии — дополнительно ручное
@@ -194,8 +201,10 @@ python app.py                     # http://localhost:5000 (порт — из $PO
 
 ## Деплой
 
-- **GitHub Pages (рекомендуется, бесплатно):** Settings → Pages → Deploy from branch
+- **GitHub Pages (статический fallback без сервера, бесплатно):** Settings → Pages → Deploy from branch
   `main` → папка `/docs` → https://masterru-tech.github.io/physics-trainer/
-- **Render.com (серверная версия):** в `server/` лежат `Procfile`
-  (`web: gunicorn app:app`) и `render.yaml` (runtime python,
-  build `pip install -r requirements.txt`, start `gunicorn app:app`).
+- **Серверная версия (основная):** в корне лежат `Dockerfile` (python:3.11-slim)
+  и `Procfile` (`web: gunicorn --chdir server app:app`); для Render.com —
+  `server/render.yaml` (Docker runtime, healthcheck `/api/health`).
+  Переменные окружения: `SECRET_KEY`, `DATABASE_URL`, `PORT`, `ADMIN_USERNAME`
+  (см. `.env.example`). Тесты API: `python3 server/tests/test_api.py`.
