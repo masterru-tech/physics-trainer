@@ -208,3 +208,29 @@ python app.py                     # http://localhost:5000 (порт — из $PO
   `server/render.yaml` (Docker runtime, healthcheck `/api/health`).
   Переменные окружения: `SECRET_KEY`, `DATABASE_URL`, `PORT`, `ADMIN_USERNAME`
   (см. `.env.example`). Тесты API: `python3 server/tests/test_api.py`.
+
+### Деплой на PythonAnywhere (бесплатный аккаунт)
+
+Серверная версия работает на бесплатном тарифе PythonAnywhere (Flask + SQLite;
+WSGI обслуживает сам PythonAnywhere, gunicorn не требуется):
+
+1. В консоли PythonAnywhere: `git clone https://github.com/masterru-tech/physics-trainer.git`,
+   затем виртуальное окружение и зависимости из корневого `requirements.txt`:
+   `mkvirtualenv --python=python3.10 physics-trainer` (или `python3 -m venv venv && source venv/bin/activate`),
+   `pip install -r requirements.txt`.
+2. Вкладка **Web → Add a new web app → Manual configuration → Python 3.10**:
+   Virtualenv — путь к созданному окружению, Working directory —
+   `/home/<username>/physics-trainer`.
+3. В файле WSGI (ссылка на вкладке Web) оставьте:
+   ```python
+   import sys
+   path = '/home/<username>/physics-trainer'
+   if path not in sys.path:
+       sys.path.insert(0, path)
+   from wsgi import application
+   ```
+4. При необходимости задайте до импорта переменные окружения, например
+   `os.environ['ADMIN_USERNAME'] = 'moilogin'` (или первый зарегистрированный
+   пользователь станет админом сам). `DATABASE_URL` не задаём — используется SQLite `server/physics.db`; таблицы и задачи создаются автоматически при первом импорте.
+5. **Reload** на вкладке Web и включите Force HTTPS. Статику отдаёт сам Flask
+   (отдельная настройка static files не нужна).

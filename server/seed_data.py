@@ -47,6 +47,25 @@ def load_variant_tasks(num):
     return out
 
 
+def load_custom_tasks():
+    """Пользовательские задачи статической версии (docs/data/custom_tasks.json).
+
+    На статическом сайте они подмешиваются к банку; при пустом/отсутствующем
+    файле возвращается пустой список.
+    """
+    path = os.path.join(DOCS_DIR, "data", "custom_tasks.json")
+    if not os.path.exists(path):
+        return []
+    try:
+        data = _load_json(path)
+    except Exception:
+        return []
+    tasks = data["tasks"] if isinstance(data, dict) else data
+    if not isinstance(tasks, list):
+        return []
+    return [dict(t) for t in tasks if isinstance(t, dict)]
+
+
 def generate_all(seed=42):
     """Совместимость со старым API: общий банк одной картинкой."""
     return load_bank_tasks()

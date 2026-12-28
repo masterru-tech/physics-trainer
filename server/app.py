@@ -24,7 +24,7 @@ from functools import wraps
 
 from flask import Flask, g, jsonify, request, send_from_directory
 from sqlalchemy import (Boolean, Column, DateTime, Float, ForeignKey, Integer,
-                        JSON, String, Text, create_engine, inspect)
+                        JSON, String, Text, create_engine, inspect, text)
 from sqlalchemy.orm import declarative_base, relationship, scoped_session, sessionmaker
 from sqlalchemy.pool import NullPool
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -175,9 +175,36 @@ class Attempt(Base):
     created_at = Column(DateTime, default=utcnow, index=True)
 
 
+class DailyAttempt(Base):
+    """Дневной учёт попыток для лимита (materialized из attempts при записи)."""
+    __tablename__ = "daily_attempts"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    user_key = Column(String(120), nullable=False, index=True)
+    task_id = Column(Integer, nullable=False, index=True)
+    day = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD (UTC)
+    created_at = Column(DateTime, default=utcnow)
+
+
 class DeletedTaskId(Base):
     __tablename__ = "deleted_task_ids"
     task_id = Column(Integer, primary_key=True)
+
+
+def _backfill_daily_attempts():
+    """Разовый перенос дневного учёта из attempts в daily_attempts (апгрейд старых БД)."""
+    s = SessionLocal()
+    try:
+        if s.query(DailyAttempt).count() == 0 and s.query(Attempt).count() > 0:
+            for a in s.query(Attempt).all():
+                if a.task_id is None:
+                    continue
+                day = a.created_at.strftime("%Y-%m-%d") if a.created_at else _today_str()
+                s.add(DailyAttempt(user_id=a.user_id, user_key=a.user_key,
+                                   task_id=a.task_id, day=day))
+            s.commit()
+    finally:
+        SessionLocal.remove()
 
 
 def init_db():
@@ -190,6 +217,7 @@ def init_db():
             # старая локальная sqlite-база до full-stack схемы — пересоздаём
             Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
+    _backfill_daily_attempts()
 
 
 def _task_kwargs(raw, custom=False):
@@ -234,12 +262,28 @@ def seed_if_empty():
             s.commit()
         if s.query(Task).count() == 0:
             try:
-                from seed_data import load_bank_tasks, load_variant_index, load_variant_tasks
+                from seed_data import (load_bank_tasks, load_custom_tasks,
+                                       load_variant_index, load_variant_tasks)
             except ImportError:
-                from server.seed_data import load_bank_tasks, load_variant_index, load_variant_tasks
+                from server.seed_data import (load_bank_tasks, load_custom_tasks,
+                                              load_variant_index, load_variant_tasks)
             for raw in load_bank_tasks():
                 kw = _task_kwargs(raw)
                 s.add(Task(id=int(raw["id"]), **kw))
+            s.commit()
+            # PostgreSQL: подтянуть последовательность id после явных id банка
+            if engine.dialect.name == "postgresql":
+                try:
+                    s.execute(text("SELECT setval('tasks_id_seq', (SELECT MAX(id) FROM tasks))"))
+                    s.commit()
+                except Exception:
+                    s.rollback()
+            # Пользовательские задачи статической версии (если файл непуст)
+            for raw in load_custom_tasks():
+                kw = _task_kwargs(raw, custom=True)
+                if not kw.get("source"):
+                    kw["source"] = "admin"
+                s.add(Task(**kw))
             s.commit()
             if s.query(Variant).count() == 0:
                 used_vt_ids = set()
@@ -417,12 +461,13 @@ def user_attempts(key):
 
 
 def used_today_set(key):
+    """Свежие задачи сегодня — из таблицы daily_attempts (дневной учёт лимита)."""
     today = _today_str()
     out = set()
-    for a in SessionLocal.query(Attempt.task_id).filter(
-            Attempt.user_key == key, Attempt.created_at >= datetime.strptime(today, "%Y-%m-%d")).all():
-        if a[0] is not None:
-            out.add(a[0])
+    for (tid,) in SessionLocal.query(DailyAttempt.task_id).filter(
+            DailyAttempt.user_key == key, DailyAttempt.day == today).all():
+        if tid is not None:
+            out.add(tid)
     return out
 
 
@@ -538,11 +583,12 @@ def current_user():
     if hasattr(g, "_current_user"):
         return g._current_user
     user = None
-    token = request.cookies.get("pt_token") or ""
+    token = ""
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        token = auth[7:].strip()
     if not token:
-        auth = request.headers.get("Authorization", "")
-        if auth.startswith("Bearer "):
-            token = auth[7:].strip()
+        token = request.cookies.get("pt_token") or ""
     uid = verify_token(token) if token else None
     if uid is not None:
         user = SessionLocal.get(User, uid)
@@ -612,6 +658,8 @@ def record_attempt(account, display, key, task, answer, mode, used_hint=False,
         used_hint=bool(used_hint), over_limit=bool(over_limit),
     )
     s.add(att)
+    s.add(DailyAttempt(user_id=account.id if account else None, user_key=key,
+                       task_id=task.id, day=_today_str()))
     s.commit()
     xp_total, gains = xp_replay(user_attempts(key))
     return att, gains.get(att.id, 0), xp_total
@@ -824,6 +872,25 @@ def task_delete(tid):
     return jsonify({"ok": True, "synced": "server", "syncMessage": "Удалено на сервере"})
 
 
+@app.route("/api/admin/tasks", methods=["GET"])
+@admin_required
+def admin_tasks_list():
+    rows = SessionLocal.query(Task).filter(Task.is_custom == True).order_by(Task.id).all()  # noqa: E712
+    return jsonify([pub_task(t, with_answers=True) for t in rows])
+
+
+@app.route("/api/admin/tasks", methods=["POST"])
+@admin_required
+def admin_tasks_create():
+    return task_create()
+
+
+@app.route("/api/admin/tasks/<int:tid>", methods=["DELETE"])
+@admin_required
+def admin_tasks_delete(tid):
+    return task_delete(tid)
+
+
 @app.route("/api/tasks/export-package", methods=["GET"])
 @admin_required
 def tasks_export():
@@ -993,6 +1060,7 @@ def api_reset_stats():
     elif find_user_by_name(display):
         return fail(403, "Сбросить статистику можно только для своего аккаунта")
     SessionLocal.query(Attempt).filter(Attempt.user_key == key).delete()
+    SessionLocal.query(DailyAttempt).filter(DailyAttempt.user_key == key).delete()
     SessionLocal.commit()
     return jsonify({"ok": True})
 

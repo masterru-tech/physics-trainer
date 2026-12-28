@@ -85,6 +85,8 @@ chk(blocked, "после 10 свежих задач — 402 daily_limit")
 j = rr.get_json()
 chk(j.get("error") == "daily_limit" and j.get("limit") == 10 and j.get("pricing_url") == "/pricing",
     "форма ответа 402")
+daily_rows = S.query(A.DailyAttempt).filter_by(user_key="stud").count()
+chk(daily_rows >= 10, "daily_attempts: дневной учёт пишется (%d записей)" % daily_rows)
 
 r = c.post("/api/premium/demo-activate", json={}, headers=H)
 chk(r.status_code == 200 and r.get_json()["user"]["is_premium"], "демо-Premium активируется")
@@ -137,6 +139,17 @@ chk(r.status_code == 200 and r.get_json()["ok"], "admin добавляет за�
 new_id = r.get_json()["id"]
 r = c.delete("/api/tasks/%d" % new_id, headers=boss)
 chk(r.status_code == 200, "admin удаляет задачу")
+r = c.post("/api/admin/tasks", json={"question": "5+5?", "task_type": "numeric", "section_id": 1,
+                                     "exam_number": 1, "correct_options": "10"}, headers=H)
+chk(r.status_code == 403, "student не может через /api/admin/tasks (403)")
+r = c.post("/api/admin/tasks", json={"question": "5+5?", "task_type": "numeric", "section_id": 1,
+                                     "exam_number": 1, "correct_options": "10"}, headers=boss)
+chk(r.status_code == 200 and r.get_json()["ok"], "admin добавляет через POST /api/admin/tasks")
+alias_id = r.get_json()["id"]
+lst = c.get("/api/admin/tasks", headers=boss).get_json()
+chk(any(t["id"] == alias_id for t in lst), "GET /api/admin/tasks — список пользовательских задач")
+r = c.delete("/api/admin/tasks/%d" % alias_id, headers=boss)
+chk(r.status_code == 200, "admin удаляет через DELETE /api/admin/tasks/<id>")
 r = c.get("/api/tasks/export-package", headers=boss)
 chk(r.status_code == 200, "export-package для admin")
 r = c.post("/api/tasks/import", json={"tasks": [
@@ -178,5 +191,17 @@ t = S.get(A.Task, 1001)
 r = c.post("/api/check", json={"task_id": 1001, "answer": t.correct_options,
                                 "user": "guestname", "mode": "training"})
 chk(r.status_code == 200 and r.get_json()["correct"], "гость может решать (под своим именем)")
+
+# --- reset-stats чистит attempts и daily_attempts ---
+r = c.post("/api/reset-stats", json={"user": "Stud"}, headers=H)
+chk(r.status_code == 200, "reset-stats для своего аккаунта")
+chk(S.query(A.Attempt).filter_by(user_key="stud").count() == 0
+    and S.query(A.DailyAttempt).filter_by(user_key="stud").count() == 0,
+    "после reset-stats обе таблицы пусты")
+
+# --- wsgi.py (точка входа PythonAnywhere) импортируется ---
+sys.path.insert(0, ROOT)
+import wsgi  # noqa: E402
+chk(wsgi.application is not None, "wsgi.py: application готов")
 
 print("ALL API TESTS OK")
