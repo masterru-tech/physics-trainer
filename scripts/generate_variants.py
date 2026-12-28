@@ -1,19 +1,18 @@
-# -*- coding: utf-8 -*-
-"""Генератор 15 полных пробных вариантов ЕГЭ по физике (15 × 30 = 450 задач).
+"""Генератор 15 полных пробных вариантов ЕГЭ по физике (структура ЕГЭ-26:
+15 × 26 = 390 задач; часть 1 — задания 1–20, часть 2 — задания 21–26).
 
-Каждый вариант — файл docs/data/variants/variant_NN.json с заданиями 1–30 строго
-по кодификатору (раздел по номеру, типы как в банке: выборные номера — choice,
-расчётные и 23–30 — numeric), плюс общий docs/data/variants/index.json.
+Каждый вариант — файл docs/data/variants/variant_NN.json с заданиями 1–26 строго
+по структуре ФИПИ-2026 (раздел и тип ответа по номеру — scripts/pools26.py),
+плюс общий docs/data/variants/index.json. Задания 21–26 содержат критерии
+оценивания (CRITERIA_BY_NUMBER из pools26).
 
-Переиспользует шаблоны и пулы утверждений scripts/generate_bank.py и дополняет
-их собственными шаблонами с широкими диапазонами параметров, чтобы все 450 задач
-были уникальны и не пересекались с существующим банком (495 задач) и между собой.
+Уникальность: задачи не повторяются с общим банком (docs/tasks.json) и между
+вариантами — по сигнатуре (вопрос+варианты), по точному тексту числовых задач
+и по скелету условия (≤2 повторов одной модели на номер во всех вариантах
+и ≤6 суммарно с банком).
 
-Генерация партиями по 5 вариантов (детерминированно, по варианту):
-  python3 scripts/generate_variants.py --start 1  --end 5
-  python3 scripts/generate_variants.py --start 6  --end 10
-  python3 scripts/generate_variants.py --start 11 --end 15
-Проверка: python3 scripts/check_variants.py [--partial]
+Запуск:  python3 scripts/generate_variants.py [--start 1 --end 15]
+Проверка: python3 scripts/check_variants.py
 """
 import argparse
 import importlib.util
@@ -22,6 +21,7 @@ import math
 import os
 import re
 import random
+from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VAR_DIR = os.path.join(ROOT, "docs", "data", "variants")
@@ -332,7 +332,8 @@ def _(r):
 def _(r):
     t1 = r.choice([1, 2, 3, 5]); ratio = r.choice([4, 9])
     t2 = t1 * ratio ** 1.5
-    return spec("Астрофизика", f"Планета обращается вокруг звезды с периодом {fmt(t1)} года. Вторая планета той же системы имеет большую полуось орбиты в {fmt(ratio)} {GB.plural_raz(ratio)} больше. Найдите период обращения второй планеты. Ответ дайте в годах.",
+    gw = "год" if t1 == 1 else ("года" if t1 <= 4 else "лет")
+    return spec("Астрофизика", f"Планета обращается вокруг звезды с периодом {fmt(t1)} {gw}. Вторая планета той же системы имеет большую полуось орбиты в {fmt(ratio)} {GB.plural_raz(ratio)} больше. Найдите период обращения второй планеты. Ответ дайте в годах.",
                 t2, "лет", [f"По третьему закону Кеплера T₂ = T₁·({fmt(ratio)})^1,5.", f"Подставляем: T₂ = {fmt(t1)} · {fmt(ratio**1.5)} = {fmt(t2)} лет."], "Период пропорционален полуоси в степени три вторых.")
 
 @extrareg(24)
@@ -423,10 +424,9 @@ def render_single_stmt2(r, section_id, difficulty):
 STMT_NUMBERS = {1, 6, 10, 11, 14, 16, 18, 20}
 
 def variant_type(number, v):
-    expanded = []
-    for t, c in TYPE_COUNTS[number].items():
-        expanded.extend([t] * c)
-    return expanded[(v * 3 + number) % 10]
+    """Тип задания по номеру в структуре ЕГЭ-26 (v не используется)."""
+    import pools26
+    return {"numeric": N_, "multi_choice": M_, "qualitative": S_, "single_choice": S_}[pools26.SLOT_TYPE[number]]
 
 def norm_q(q):
     return re.sub(r"\s+", " ", str(q or "").strip().lower())
@@ -480,75 +480,115 @@ def sig(t):
     return (norm_q(t.get("question")), _answer_key(t))
 
 def load_existing():
+    """Существующие банк и варианты: сигнатуры, тексты, скелеты числовых задач,
+    счётчики сценариев качественной задачи №21 в банке."""
+    import pools26
     base_sigs, base_qs = set(), set()
+    bank_skel = Counter()
+    bank21 = Counter()
+    bank20 = Counter()
     if os.path.exists(BASE_PATH):
-        for t in json.load(open(BASE_PATH, encoding="utf-8")):
-            if t.get("source") == "trial_variant":
-                continue
-            base_sigs.add(sig(t)); base_qs.add(norm_q(t.get("question")))
+        data = json.load(open(BASE_PATH, encoding="utf-8"))
+        bank = data if isinstance(data, list) else data.get("tasks", [])
+        for t in bank:
+            base_sigs.add(sig(t))
+            base_qs.add(norm_q(t.get("question")))
+            if t.get("task_type") == N_:
+                bank_skel[pools26.skeleton(t.get("question"))] += 1
+            if t.get("exam_number") == 21:
+                bank21[pools26.scen_id_of_question(t.get("question"), 21)] += 1
+            if t.get("exam_number") == 20:
+                bank20[pools26.scen_id_of_question(t.get("question"), 20)] += 1
     by_variant = {}
     if os.path.isdir(VAR_DIR):
         for fn in sorted(os.listdir(VAR_DIR)):
-            m = re.match(r"variant_(\d+)\.json", fn)
-            if not m:
-                continue
-            data = json.load(open(os.path.join(VAR_DIR, fn), encoding="utf-8"))
-            by_variant[int(m.group(1))] = data.get("tasks", [])
-    return base_sigs, base_qs, by_variant
+            m = re.match(r"variant_(\d+)\.json$", fn)
+            if m:
+                data = json.load(open(os.path.join(VAR_DIR, fn), encoding="utf-8"))
+                by_variant[int(m.group(1))] = data.get("tasks", [])
+    return base_sigs, base_qs, by_variant, bank_skel, bank21, bank20
 
-def generate_variant(v, used_sigs, used_qs):
+
+def _skel_key(t):
+    import pools26
+    en = t.get("exam_number")
+    if en is None:
+        return None
+    if t.get("task_type") == N_:
+        return (en, pools26.skeleton(t.get("question")))
+    if en == 21:
+        return (21, pools26.scen_id_of_question(t.get("question"), 21))
+    if en == 20:
+        return (20, pools26.scen_id_of_question(t.get("question"), 20))
+    return None
+
+
+def generate_variant(v, used_sigs, used_qs, bank_skel, bank21, bank20, var_skel):
     """v — 1-based. used_* содержат чужие задачи (не этот вариант)."""
+    import pools26
     rng = random.Random(910000 + v * 1000)
     tasks = []
     local_qs = set()
-    for number in range(1, 31):
-        section_id = EXAM_SECTION[number]
+    for number in range(1, 27):
+        slot_type = pools26.SLOT_TYPE[number]
         diff = GB.difficulty_plan(number, (number + v) % 10)
-        ttype = variant_type(number, v - 1)
         made = None
-        for _attempt in range(1500):
-            if ttype == M_:
-                cand = render_multi2(rng, section_id, diff)
-                if cand is None:
+        for _attempt in range(2500):
+            cand = pools26.make_candidate(number, rng, diff)
+            if sig(cand) in used_sigs:
+                continue
+            nq = norm_q(cand["question"])
+            if cand["task_type"] == N_ and (nq in used_qs or nq in local_qs):
+                continue
+            if cand["task_type"] == N_:
+                sk = pools26.skeleton(cand["question"])
+                if var_skel.get((number, sk), 0) >= 2:
                     continue
-            elif ttype == S_ and (number in STMT_NUMBERS or rng.random() < 0.45):
-                cand = render_single_stmt2(rng, section_id, diff)
-                if cand is None:
-                    sp = rng.choice(all_num_templates(number))(rng)
-                    cand = GB.render_single_from_spec(sp, rng, diff)
-            elif ttype == S_:
-                sp = rng.choice(all_num_templates(number))(rng)
-                cand = GB.render_single_from_spec(sp, rng, diff)
-            else:
-                sp = rng.choice(all_num_templates(number))(rng)
-                cand = GB.render_numeric(sp, diff)
-            key = sig(cand)
-            if key in used_sigs:
-                continue
-            if norm_q(cand["question"]) in local_qs:
-                continue
-            if cand["task_type"] == N_ and norm_q(cand["question"]) in used_qs:
-                continue
+                if bank_skel.get(sk, 0) + var_skel.get((number, sk), 0) >= 6:
+                    continue
+            if slot_type == pools26.Q_:
+                sc = cand.get("_scen")
+                if var_skel.get((21, sc), 0) >= 2:
+                    continue
+                if bank21.get(sc, 0) + var_skel.get((21, sc), 0) >= 4:
+                    continue
+            if number == 20:
+                sc = cand.get("_scen")
+                if var_skel.get((20, sc), 0) >= 2:
+                    continue
+                if bank20.get(sc, 0) + var_skel.get((20, sc), 0) >= 6:
+                    continue
             made = cand
             break
         assert made is not None, f"вариант {v} задание {number}: не удалось сгенерировать уникальную задачу"
         used_sigs.add(sig(made))
         used_qs.add(norm_q(made["question"]))
         local_qs.add(norm_q(made["question"]))
+        k = _skel_key({**made, "exam_number": number})
+        if k is not None:
+            var_skel[k] = var_skel.get(k, 0) + 1
         made["exam_number"] = number
         tasks.append(made)
     return tasks
 
+
 def main():
+    import pools26
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", type=int, default=1)
     ap.add_argument("--end", type=int, default=15)
     args = ap.parse_args()
     assert 1 <= args.start <= args.end <= 15
     os.makedirs(VAR_DIR, exist_ok=True)
-    base_sigs, base_qs, by_variant = load_existing()
+    base_sigs, base_qs, by_variant, bank_skel, bank21, bank20 = load_existing()
 
-    # индекс: сохраняем существующие записи, обновляем сгенерированные
+    var_skel = {}
+    for vn, ts in by_variant.items():
+        for t in ts:
+            k = _skel_key(t)
+            if k is not None:
+                var_skel[k] = var_skel.get(k, 0) + 1
+
     index_path = os.path.join(VAR_DIR, "index.json")
     index_entries = {}
     if os.path.exists(index_path):
@@ -556,33 +596,40 @@ def main():
             index_entries[e["id"]] = e
 
     next_id = 20000
-    # стабильная нумерация id: считаем существующие задачи младших вариантов
     for vn in sorted(by_variant):
         next_id = max(next_id, max((t["id"] for t in by_variant[vn]), default=next_id))
 
     for v in range(args.start, args.end + 1):
+        for t in by_variant.get(v, []):
+            k = _skel_key(t)
+            if k is not None and k in var_skel:
+                var_skel[k] -= 1
+                if var_skel[k] <= 0:
+                    del var_skel[k]
         used_sigs = set(base_sigs)
         used_qs = set(base_qs)
         for vn, ts in by_variant.items():
             if vn == v:
                 continue
             for t in ts:
-                used_sigs.add(sig(t)); used_qs.add(norm_q(t.get("question")))
-        tasks = generate_variant(v, used_sigs, used_qs)
-        # id: переиспользуем старые id этого варианта при регенерации, иначе выдаём новые
+                used_sigs.add(sig(t))
+                used_qs.add(norm_q(t.get("question")))
         old_ids = {t["exam_number"]: t["id"] for t in by_variant.get(v, [])}
+        tasks = generate_variant(v, used_sigs, used_qs, bank_skel, bank21, bank20, var_skel)
         full = []
         for cand in tasks:
             number = cand.pop("exam_number")
-            if number in old_ids:
-                tid = old_ids[number]
-            else:
+            tid = old_ids.get(number)
+            if tid is None and 21 <= number <= 26:
+                tid = old_ids.get(number + 4)
+            if tid is None:
                 next_id += 1
                 tid = next_id
+            sid = cand["section_id"]
             full.append({
                 "id": tid,
-                "section_id": EXAM_SECTION[number],
-                "section_name": SECTIONS[EXAM_SECTION[number]][0],
+                "section_id": sid,
+                "section_name": SECTIONS[sid][0],
                 "exam_number": number,
                 "topic": cand["topic"],
                 "task_type": cand["task_type"],
@@ -597,14 +644,14 @@ def main():
                 "hint": cand.get("hint", ""),
                 "difficulty": cand["difficulty"],
                 "source": "trial_variant",
-                **({"criteria": CRITERIA} if number >= 25 else {}),
+                **({"criteria": pools26.CRITERIA_BY_NUMBER[number]} if number >= 21 else {}),
             })
         full.sort(key=lambda t: t["exam_number"])
         avg_diff = sum(t["difficulty"] for t in full) / len(full)
         label = "Базовый" if avg_diff < 1.7 else ("Повышенный" if avg_diff < 2.3 else "Высокий")
         focus = []
         for t in full:
-            if t["exam_number"] >= 25 and t["topic"] not in focus:
+            if t["exam_number"] >= 21 and t["topic"] not in focus:
                 focus.append(t["topic"])
         payload = {"variant": v, "title": f"Вариант {v}", "tasks": full}
         fname = f"variant_{v:02d}.json"
@@ -614,12 +661,13 @@ def main():
         index_entries[v] = {"id": v, "file": fname, "title": f"Вариант {v}",
                             "difficulty": label, "topics": focus,
                             "sections": sorted({t["section_name"] for t in full})}
-        print(f"{fname}: 30 задач, сложность {label} (средняя {avg_diff:.2f}), темы части 2: {focus}")
+        print(f"{fname}: 26 задач, сложность {label} (средняя {avg_diff:.2f}), темы части 2: {focus}")
 
     index = {"variants": [index_entries[k] for k in sorted(index_entries)]}
     with open(index_path, "w", encoding="utf-8") as f:
         json.dump(index, f, ensure_ascii=False, indent=1)
     print(f"index.json обновлён: записей {len(index['variants'])}")
+
 
 if __name__ == "__main__":
     main()

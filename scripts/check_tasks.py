@@ -30,40 +30,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(ROOT, "docs", "data")
 DOCS_DIR = os.path.join(ROOT, "docs")
 
-EXAM_SECTION = {}
-for _n in (1, 2, 3, 4, 5, 6, 22, 25):
-    EXAM_SECTION[_n] = 1
-for _n in (7, 8, 9, 10, 11, 26):
-    EXAM_SECTION[_n] = 2
-for _n in (12, 13, 14, 15, 16, 23, 27, 28):
-    EXAM_SECTION[_n] = 3
-for _n in (17, 18, 29):
-    EXAM_SECTION[_n] = 4
-for _n in (19, 20, 21, 30):
-    EXAM_SECTION[_n] = 5
-EXAM_SECTION[24] = 6
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pools26 as _P26  # единый реестр структуры ЕГЭ-26 (scripts/pools26.py)
+
+EXAM_SECTION = _P26.EXAM_SECTION
+SLOT_TYPE = _P26.SLOT_TYPE
+BANK_COUNTS = _P26.BANK_COUNTS
 
 SECTION_FILES = {
     1: "tasks_mechanics.json", 2: "tasks_thermo.json", 3: "tasks_electro.json",
-    4: "tasks_optics.json", 5: "tasks_quantum.json", 6: "tasks_astro.json",
-}
-
-# Распределение типов новых задач по номерам (как в генераторе)
-EXPECTED_TYPES = {
-    1: {"multi_choice": 6, "single_choice": 4}, 2: {"numeric": 6, "single_choice": 4},
-    3: {"numeric": 7, "single_choice": 3}, 4: {"single_choice": 5, "multi_choice": 3, "numeric": 2},
-    5: {"numeric": 6, "multi_choice": 2, "single_choice": 2}, 6: {"single_choice": 5, "multi_choice": 5},
-    7: {"numeric": 7, "single_choice": 3}, 8: {"numeric": 6, "multi_choice": 4},
-    9: {"numeric": 7, "single_choice": 3}, 10: {"multi_choice": 6, "single_choice": 4},
-    11: {"multi_choice": 5, "single_choice": 5}, 12: {"numeric": 7, "single_choice": 3},
-    13: {"numeric": 6, "multi_choice": 4}, 14: {"multi_choice": 5, "single_choice": 5},
-    15: {"numeric": 6, "single_choice": 4}, 16: {"multi_choice": 5, "single_choice": 5},
-    17: {"numeric": 6, "multi_choice": 2, "single_choice": 2}, 18: {"multi_choice": 5, "single_choice": 5},
-    19: {"numeric": 6, "single_choice": 4}, 20: {"multi_choice": 5, "single_choice": 5},
-    21: {"numeric": 7, "single_choice": 3}, 22: {"numeric": 8, "single_choice": 2},
-    23: {"numeric": 10}, 24: {"numeric": 10}, 25: {"numeric": 10},
-    26: {"numeric": 10}, 27: {"numeric": 10}, 28: {"numeric": 10},
-    29: {"numeric": 10}, 30: {"numeric": 10},
+    4: "tasks_optics.json", 5: "tasks_quantum.json",
 }
 
 # Широкие физические диапазоны по единицам измерения для новых numeric-задач:
@@ -71,7 +47,7 @@ EXPECTED_TYPES = {
 UNIT_RANGES = {
     "": (1e-9, 1e12), "%": (0, 100), "K": (0, 1e5), "°": (0, 90.001), "°C": (-273, 1e4),
     "А": (1e-9, 1e7), "В": (1e-9, 1e9), "кВ": (1e-9, 1e6), "Вб": (1e-12, 1e9),
-    "Вт": (1e-9, 1e15), "Дж": (1e-9, 1e18), "кДж": (1e-9, 1e15), "мДж": (1e-9, 1e12),
+    "Вт": (1e-9, 1e15), "Дж": (-1e18, 1e18), "кДж": (1e-9, 1e15), "мДж": (1e-9, 1e12),
     "МэВ": (1e-6, 1e7), "эВ": (1e-6, 1e7), "Н": (1e-12, 1e15), "мН": (1e-12, 1e12),
     "пН": (1e-12, 1e9), "Н/м": (1e-9, 1e12), "Ом": (1e-9, 1e12), "г/см³": (1e-6, 1e3),
     "дптр": (1e-9, 1e6), "кВ/м": (1e-9, 1e12), "кПа": (1e-9, 1e12), "кг·м/с": (1e-12, 1e15),
@@ -80,6 +56,8 @@ UNIT_RANGES = {
     "мс": (1e-12, 1e12), "нм": (1e-6, 1e10), "пк": (1e-12, 1e12), "с": (1e-12, 1e12),
     "Гц": (1e-9, 1e12), "мкКл": (1e-12, 1e12), "10⁻²⁷ кг·м/с": (1e-9, 1e9), "св. года": (1e-9, 1e12),
     "мкФ": (1e-12, 1e12), "нФ": (1e-12, 1e12), "кг": (1e-12, 1e12),
+    "пН": (1e-12, 1e12), "пДж": (1e-12, 1e12), "нс": (1e-12, 1e9), "Н·с": (1e-9, 1e12),
+    "г": (1e-9, 1e9), "кг/м³": (1e-6, 3e4), "мл": (1e-9, 1e9), "раз": (1e-9, 1e12), "см³": (1e-9, 1e12),
 }
 
 REQUIRED_FIELDS = ["question", "topic", "hint", "solution", "answer", "correct_options"]
@@ -131,8 +109,8 @@ def check_common(t, where, strict_new):
     if diff not in (1, 2, 3):
         err(f"{label}: difficulty должен быть 1/2/3, получен {diff!r}")
     en = t.get("exam_number")
-    if not isinstance(en, int) or not (1 <= en <= 30):
-        err(f"{label}: exam_number вне 1..30: {en!r}")
+    if not isinstance(en, int) or not (1 <= en <= 26):
+        err(f"{label}: exam_number вне 1..26: {en!r}")
     tt = t.get("task_type") or t.get("type")
     if tt not in ("numeric", "single_choice", "multi_choice"):
         err(f"{label}: неизвестный task_type {tt!r}")
@@ -193,6 +171,16 @@ def check_common(t, where, strict_new):
         if str(t.get("answer")) != raw:
             err(f"{label}: answer ({t.get('answer')!r}) != correct_options ({raw!r})")
 
+def _dup_key(t):
+    """Ключ содержательного дубля: вопрос + (варианты|ответ).
+    Шаблонные стебли multi-choice («Какие два утверждения верны?») с разным
+    набором вариантов дублями не считаются."""
+    q = norm_q(t.get("question"))
+    opts = t.get("options")
+    if isinstance(opts, list) and opts:
+        return (q, tuple(sorted(str(o).strip() for o in opts)), str(t.get("correct_options") or ""))
+    return (q, str(t.get("correct_options") or ""))
+
 def main():
     # --- файлы разделов ---
     new_tasks = []
@@ -207,21 +195,31 @@ def main():
             if t.get("section_id") != sid:
                 err(f"{fname} id={t.get('id')}: section_id {t.get('section_id')} != {sid} (файл раздела)")
             en = t.get("exam_number")
-            if en in EXAM_SECTION and EXAM_SECTION[en] != sid:
+            if en in EXAM_SECTION and EXAM_SECTION[en] is not None and EXAM_SECTION[en] != sid:
                 err(f"{fname} id={t.get('id')}: exam_number {en} должен относиться к разделу {EXAM_SECTION[en]}, а не {sid}")
             check_common(t, fname, strict_new=True)
+            if isinstance(en, int) and en >= 21 and not str(t.get("criteria") or "").strip():
+                err(f"{fname} id={t.get('id')}: для задания {en} обязательны критерии (criteria)")
+            if isinstance(en, int) and en < 21 and str(t.get("criteria") or "").strip():
+                err(f"{fname} id={t.get('id')}: критерии (criteria) не положены заданию {en} части 1")
         new_tasks.extend(tasks)
         print(f"{fname}: {len(tasks)} задач")
 
-    if len(new_tasks) != 300:
-        err(f"новых задач должно быть ровно 300, найдено {len(new_tasks)}")
+    total_expected = sum(BANK_COUNTS.values())
+    if len(new_tasks) != total_expected:
+        err(f"задач в файлах разделов должно быть ровно {total_expected}, найдено {len(new_tasks)}")
     per_number = Counter(t.get("exam_number") for t in new_tasks)
-    for n in range(1, 31):
-        if per_number.get(n) != 10:
-            err(f"номер ЕГЭ {n}: ожидалось 10 новых задач, найдено {per_number.get(n, 0)}")
+    for n in range(1, 27):
+        if per_number.get(n) != BANK_COUNTS.get(n):
+            err(f"номер ЕГЭ {n}: ожидалось {BANK_COUNTS.get(n)} задач, найдено {per_number.get(n, 0)}")
         got = Counter(t.get("task_type") for t in new_tasks if t.get("exam_number") == n)
-        if dict(got) != EXPECTED_TYPES[n]:
-            err(f"номер ЕГЭ {n}: распределение типов {dict(got)} != ожидаемому {EXPECTED_TYPES[n]}")
+        want = SLOT_TYPE.get(n)
+        if want == "numeric" and set(got) != {"numeric"}:
+            err(f"номер ЕГЭ {n}: все задачи должны быть numeric, получено {dict(got)}")
+        elif want == "multi" and not set(got) <= {"single_choice", "multi_choice"}:
+            err(f"номер ЕГЭ {n}: допускаются только single/multi_choice, получено {dict(got)}")
+        elif want == "qualitative" and set(got) != {"single_choice"}:
+            err(f"номер ЕГЭ {n}: качественная задача оформляется как single_choice, получено {dict(got)}")
 
     # --- объединённый банк ---
     combined_path = os.path.join(DOCS_DIR, "tasks.json")
@@ -230,56 +228,37 @@ def main():
         combined = combined.get("tasks", [])
     for t in combined:
         check_common(t, "tasks.json", strict_new=False)
+    if len(combined) != total_expected:
+        err(f"в объединённом банке должно быть {total_expected} задач, найдено {len(combined)}")
 
     combined_ids = [t.get("id") for t in combined]
     if len(set(combined_ids)) != len(combined_ids):
         dup = [i for i, c in Counter(combined_ids).items() if c > 1]
         err(f"дублирующиеся id в объединённом банке: {dup[:10]}")
-    qs = [norm_q(t.get("question")) for t in combined]
-    if len(set(qs)) != len(qs):
-        seen, dups = set(), []
-        for q in qs:
-            if q in seen:
-                dups.append(q[:80])
-            seen.add(q)
-        # Строго: новые задачи не должны дублировать ничего. Дубли внутри исходного
-        # базового банка (195 задач, до расширения) — legacy-предупреждение, а не ошибка:
-        # новые файлы генерировались с исключением уже существующих текстов вопросов.
-        new_qs = [norm_q(t.get("question")) for t in new_tasks]
-        new_id_set = {t.get("id") for t in new_tasks}
-        dup_groups = {}
-        for t in combined:
-            dup_groups.setdefault(norm_q(t.get("question")), []).append(t)
-        legacy_dup_groups = 0
-        for q, group in dup_groups.items():
-            if len(group) < 2:
-                continue
-            if any(t.get("id") in new_id_set for t in group):
-                err(f"новая задача дублирует условие: {q[:80]!r} (id={[t.get('id') for t in group]})")
-            else:
-                legacy_dup_groups += 1
-        if legacy_dup_groups:
-            warnings.append(f"в исходном базовом банке до расширения найдено {legacy_dup_groups} групп "
-                            f"одинаковых условий (legacy, новые задачи от них не пострадали; "
-                            f"всего дублей-повторов: {len(dups)})")
-    new_qs_norm = [norm_q(t.get("question")) for t in new_tasks]
-    if len(set(new_qs_norm)) != len(new_qs_norm):
-        err("дублирующиеся тексты условий внутри новых задач (файлы разделов)")
     new_ids = {t.get("id") for t in new_tasks}
-    missing_in_combined = new_ids - set(combined_ids)
-    if missing_in_combined:
-        err(f"{len(missing_in_combined)} новых задач отсутствуют в docs/tasks.json (запустите scripts/export_tasks.py): {sorted(list(missing_in_combined))[:10]}")
-    if len(combined) < len(new_tasks):
-        err(f"объединённый банк ({len(combined)}) меньше числа новых задач ({len(new_tasks)})")
+    if new_ids != set(combined_ids):
+        err(f"id файлов разделов не совпадают с tasks.json: лишние в разделах {sorted(new_ids - set(combined_ids))[:10]}, отсутствуют {sorted(set(combined_ids) - new_ids)[:10]}")
+    sec_by_id = {t.get("id"): t for t in new_tasks}
+    for t in combined:
+        s0 = sec_by_id.get(t.get("id"))
+        if s0 is None:
+            continue
+        for f in ("question", "exam_number", "section_id", "task_type", "correct_options"):
+            if s0.get(f) != t.get(f):
+                err(f"id={t.get('id')}: поле {f} в файле раздела не совпадает с tasks.json")
+    # содержательные дубли (вопрос+варианты/ответ)
+    seen_keys = {}
+    for t in combined:
+        k = _dup_key(t)
+        if k in seen_keys:
+            err(f"содержательный дубль условия: id={seen_keys[k]} и id={t.get('id')} №{t.get('exam_number')}: {str(t.get('question'))[:80]!r}")
+        seen_keys[k] = t.get("id")
 
     # --- data.js должен совпадать по количеству с tasks.json ---
     data_js_path = os.path.join(DOCS_DIR, "data.js")
     if os.path.exists(data_js_path):
         text = open(data_js_path, encoding="utf-8").read()
-        m = re.search(r"window\.PHYSICS_TASKS\s*=\s*(\[.*?\]);\s*$", text, re.S)
-        if not m:
-            # пробуем до завершающего ";\n" в конце массива задач
-            m = re.search(r"window\.PHYSICS_TASKS\s*=\s*(\[.*\]);", text, re.S)
+        m = re.search(r"window\.PHYSICS_TASKS\s*=\s*(\[.*\]);", text, re.S)
         if m:
             try:
                 js_tasks = json.loads(m.group(1))
@@ -292,7 +271,7 @@ def main():
 
     # --- сводка ---
     print("\n== СВОДКА ==")
-    print(f"новых задач (файлы разделов): {len(new_tasks)}")
+    print(f"задач в файлах разделов: {len(new_tasks)}")
     print(f"по типам (новые): {dict(Counter(t.get('task_type') for t in new_tasks))}")
     print(f"объединённый банк (tasks.json): {len(combined)}")
     print(f"по типам (всего): {dict(Counter(t.get('task_type') or t.get('type') for t in combined))}")

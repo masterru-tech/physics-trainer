@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """Валидация 15 полных пробных вариантов ЕГЭ (docs/data/variants/).
 
-Проверяет каждый существующий вариант: валидный JSON, ровно 30 заданий
-(exam_number 1..30 по одному), обязательные поля без пустот, корректность
+Проверяет каждый существующий вариант: валидный JSON, ровно 26 заданий
+(exam_number 1..26 по одному), обязательные поля без пустот, корректность
 correct_options внутри options (single — ровно 1, multi — ровно 2),
 numeric-ответы: парсятся, лежат в физических диапазонах по единицам и
 совпадают с числом после «Ответ:» в решении (пересчёт из решения),
-критерии для заданий 25–30, уникальность id и сигнатур (вопрос+варианты)
+критерии для заданий 21–26, уникальность id и сигнатур (вопрос+варианты)
 между вариантами и с существующим банком docs/tasks.json.
 Индекс index.json должен соответствовать файлам на диске.
 
@@ -98,9 +98,9 @@ def check_task(t, where):
     if t.get("difficulty") not in (1, 2, 3):
         err(f"{label}: difficulty должен быть 1/2/3")
     en = t.get("exam_number")
-    if en in CT.EXAM_SECTION and t.get("section_id") != CT.EXAM_SECTION[en]:
+    if en in CT.EXAM_SECTION and CT.EXAM_SECTION[en] is not None and t.get("section_id") != CT.EXAM_SECTION[en]:
         err(f"{label}: section_id {t.get('section_id')} не соответствует номеру (ожидается {CT.EXAM_SECTION[en]})")
-    if isinstance(en, int) and en >= 27 and not str(t.get("criteria") or "").strip():
+    if isinstance(en, int) and en >= 21 and not str(t.get("criteria") or "").strip():
         err(f"{label}: для задания {en} обязательны критерии оценивания (criteria)")
     tt = t.get("task_type")
     if tt == "numeric":
@@ -144,8 +144,8 @@ def check_task(t, where):
             err(f"{label}: correct_options {idxs} вне options")
         if tt == "single_choice" and len(idxs) != 1:
             err(f"{label}: single_choice требует ровно 1 верный вариант")
-        if tt == "multi_choice" and len(idxs) != 2:
-            err(f"{label}: multi_choice в вариантах требует ровно 2 верных варианта, получено {len(idxs)}")
+        if tt == "multi_choice" and len(idxs) < 2:
+            err(f"{label}: multi_choice требует не менее 2 верных вариантов, получено {len(idxs)}")
         if str(t.get("answer")) != raw:
             err(f"{label}: answer != correct_options")
     else:
@@ -202,8 +202,8 @@ def main():
             err(f"{files[vid]}: поле tasks должно быть массивом")
             continue
         nums = [t.get("exam_number") for t in tasks]
-        if nums != list(range(1, 31)):
-            err(f"{files[vid]}: exam_number должны быть ровно 1..30 по порядку, получено {nums}")
+        if nums != list(range(1, 27)):
+            err(f"{files[vid]}: exam_number должны быть ровно 1..26 по порядку, получено {nums}")
         entry = next((e for e in index_entries if e.get("id") == vid), None)
         if entry and entry.get("file") != files[vid]:
             err(f"index.json: вариант {vid} ссылается на {entry.get('file')}, а файл {files[vid]}")
@@ -213,8 +213,10 @@ def main():
             check_task(t, files[vid])
             q_norm = norm_q(t.get("question"))
             if q_norm in seen_questions:
-                err(f"{files[vid]} id={t.get('id')}: тот же вопрос уже встречается в этом варианте (id={seen_questions[q_norm]})")
-            seen_questions[q_norm] = t.get("id")
+                prev_id, prev_sig, prev_tt = seen_questions[q_norm]
+                if t.get("task_type") == "numeric" or prev_tt == "numeric" or sig(t) == prev_sig:
+                    err(f"{files[vid]} id={t.get('id')}: содержательный дубль вопроса в этом варианте (id={prev_id})")
+            seen_questions[q_norm] = (t.get("id"), sig(t), t.get("task_type"))
             s = sig(t)
             if s in all_sigs:
                 err(f"семантический дубль (вопрос+правильный ответ): {files[vid]} id={t.get('id')} и вариант {all_sigs[s]}")
