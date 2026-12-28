@@ -442,6 +442,13 @@ async function ptFetchJsonFromVariants(relPath) {
 }
 async function ptEnsureTrialIndex(force) {
   if (ptTrialIndexCache && !force) return ptTrialIndexCache;
+  try {
+    const arr = await api('/api/variants');
+    if (Array.isArray(arr) && arr.length) {
+      ptTrialIndexCache = arr.slice().sort((a, b) => Number(a.id) - Number(b.id));
+      return ptTrialIndexCache;
+    }
+  } catch (e) {/* сервер недоступен — статичный индекс ниже */}
   const j = await ptFetchJsonFromVariants('index.json');
   const arr = Array.isArray(j) ? j : j && Array.isArray(j.variants) ? j.variants : [];
   ptTrialIndexCache = arr.slice().sort((a, b) => Number(a.id) - Number(b.id));
@@ -451,6 +458,19 @@ async function ptFetchTrialVariant(entryOrId) {
   const id = entryOrId && typeof entryOrId === 'object' ? Number(entryOrId.id) : Number(entryOrId);
   if (!id) throw new Error('Не указан номер варианта');
   if (ptTrialVariantCache[id]) return ptTrialVariantCache[id];
+  try {
+    const data = await api('/api/variants/' + id);
+    const tasksRaw = Array.isArray(data) ? data : data && Array.isArray(data.tasks) ? data.tasks : [];
+    if (tasksRaw.length) {
+      const out = {
+        variant: data && !Array.isArray(data) && data.variant !== undefined ? data.variant : id,
+        title: data && !Array.isArray(data) && data.title ? data.title : 'Вариант ' + id,
+        tasks: tasksRaw.slice().sort((a, b) => Number(a.exam_number) - Number(b.exam_number))
+      };
+      ptTrialVariantCache[id] = out;
+      return out;
+    }
+  } catch (e) {/* сервер недоступен — статичный JSON ниже */}
   const file = entryOrId && typeof entryOrId === 'object' && entryOrId.file || 'variant_' + String(id).padStart(2, '0') + '.json';
   const data = await ptFetchJsonFromVariants(file);
   const tasksRaw = Array.isArray(data) ? data : data && Array.isArray(data.tasks) ? data.tasks : [];
@@ -574,6 +594,65 @@ function ptVariantTaskScore(t, userAnswer) {
 function ptVariantScore100(primary, max) {
   if (!max || max <= 0) return 0;
   return Math.max(0, Math.min(100, Math.round(100 * Number(primary || 0) / Number(max))));
+}
+
+/* Рендер текста с формулами KaTeX ($...$, $$...$$, \(...\)) — условия и решения.
+   Если KaTeX не загрузился, сегменты остаются обычным текстом. */
+function ptKatexHtml(tex, display) {
+  try {
+    if (typeof window !== 'undefined' && window.katex && window.katex.renderToString) {
+      return window.katex.renderToString(String(tex), {
+        throwOnError: false,
+        displayMode: !!display
+      });
+    }
+  } catch (e) {}
+  return null;
+}
+function RichText({
+  text,
+  className
+}) {
+  const str = text === null || text === undefined ? '' : String(text);
+  const parts = [];
+  const re = /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$|\\\(([\s\S]+?)\\\)/g;
+  let last = 0,
+    m,
+    guard = 0;
+  while ((m = re.exec(str)) !== null && guard++ < 200) {
+    if (m.index > last) parts.push({
+      k: 't',
+      v: str.slice(last, m.index)
+    });
+    parts.push({
+      k: 'm',
+      v: m[1] || m[2] || m[3] || '',
+      d: m[1] !== undefined
+    });
+    last = m.index + m[0].length;
+  }
+  if (last < str.length) parts.push({
+    k: 't',
+    v: str.slice(last)
+  });
+  if (!parts.length) return null;
+  return /*#__PURE__*/React.createElement("span", {
+    className: className
+  }, parts.map((pt, i) => {
+    if (pt.k !== 'm') return /*#__PURE__*/React.createElement("span", {
+      key: i
+    }, pt.v);
+    const html = ptKatexHtml(pt.v, pt.d);
+    if (html === null) return /*#__PURE__*/React.createElement("span", {
+      key: i
+    }, pt.d ? '$$' + pt.v + '$$' : '$' + pt.v + '$');
+    return /*#__PURE__*/React.createElement("span", {
+      key: i,
+      dangerouslySetInnerHTML: {
+        __html: html
+      }
+    });
+  }));
 }
 function ptUsers() {
   return LS.get('pt_users_db', []);
@@ -1438,7 +1517,7 @@ async function ptGetLeaderboard(force) {
     xp_rules: PT_XP_RULES
   };
 }
-const api = async (path, opts = {}) => {
+const ptLocalApi = async (path, opts = {}) => {
   const method = (opts.method || 'GET').toUpperCase();
   let body = {};
   if (opts.body) {
@@ -1981,6 +2060,48 @@ const api = async (path, opts = {}) => {
     error: 'not found: ' + method + ' ' + pathname
   });
 };
+
+/* Full-stack: сначала относительный fetch на Flask-бэкенд (cookie-сессия +
+   Bearer из pt_token). JSON-ошибка сервера авторитетна (пробрасываем как есть);
+   если сервера нет (GitHub Pages / офлайн) — локальная демо-реализация ptLocalApi. */
+const ptServerFetch = async (path, opts = {}) => {
+  const method = (opts.method || 'GET').toUpperCase();
+  const headers = Object.assign({
+    Accept: 'application/json'
+  }, opts.headers || {});
+  const tok = LS.get('pt_token', '');
+  if (tok && !headers.Authorization) headers.Authorization = 'Bearer ' + tok;
+  const init = {
+    method: method,
+    credentials: 'include',
+    headers: headers
+  };
+  if (opts.body && method !== 'GET' && method !== 'HEAD') init.body = opts.body;
+  const resp = await fetch(path, init);
+  const ct = resp.headers.get('content-type') || '';
+  if (ct.indexOf('application/json') < 0) throw new Error('not a server response');
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch (e) {
+    throw new Error('bad json from server');
+  }
+  if (!resp.ok) {
+    const err = new Error(data && (data.message || data.error) || 'HTTP ' + resp.status);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+};
+const api = async (path, opts = {}) => {
+  try {
+    return await ptServerFetch(path, opts);
+  } catch (e) {
+    if (e && e.status) throw e;
+    return ptLocalApi(path, opts);
+  }
+};
 const authHeaders = token => token ? {
   Authorization: `Bearer ${token}`
 } : {};
@@ -2223,8 +2344,14 @@ function App() {
   };
   const [logoutOpen, setLogoutOpen] = useState(false);
   const logout = () => {
-    /* Выход: удаляем ТОЛЬКО ключ сессии pt_token, всё хранилище целиком не трогаем,
-       а pt_github_pat (PAT администратора) намеренно НЕ очищаем — он нужен после повторного входа. */
+    /* Серверная cookie-сессия (HttpOnly) завершается запросом на бэкенд; локально
+       удаляем ТОЛЬКО ключ сессии pt_token, pt_github_pat намеренно НЕ очищаем. */
+    try {
+      api('/api/auth/logout', {
+        method: 'POST',
+        body: '{}'
+      }).catch(() => {});
+    } catch (e) {}
     ptClearSessionPreservingPat();
     setToken('');
     setMe(null);
@@ -2373,7 +2500,21 @@ function App() {
     onOpenAuth: () => setAuthOpen(true)
   }))), /*#__PURE__*/React.createElement("footer", {
     className: "border-t border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-500 dark:text-slate-400 px-4"
-  }, "\u0422\u0440\u0435\u043D\u0430\u0436\u0451\u0440 \u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D \xB7 ", totalTasks || '180+', " \u0437\u0430\u0434\u0430\u0447 \u0432 \u0431\u0430\u043D\u043A\u0435 \xB7 15 \u043F\u043E\u043B\u043D\u044B\u0445 \u043F\u0440\u043E\u0431\u043D\u044B\u0445 \u0432\u0430\u0440\u0438\u0430\u043D\u0442\u043E\u0432 (390 \u0437\u0430\u0434\u0430\u043D\u0438\u0439) \xB7 \u043D\u043E\u043C\u0435\u0440\u0430 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 1\u201326 \xB7 \u0440\u0435\u0436\u0438\u043C\u044B \xAB\u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430\xBB \u0438 \xAB\u042D\u043A\u0437\u0430\u043C\u0435\u043D\xBB", me?.is_premium ? ' · у вас Premium 👑' : ' · бесплатно 10 задач в день', " \xB7 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438"), logoutOpen && /*#__PURE__*/React.createElement(LogoutConfirm, {
+  }, "\u0422\u0440\u0435\u043D\u0430\u0436\u0451\u0440 \u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D \xB7 ", totalTasks || '180+', " \u0437\u0430\u0434\u0430\u0447 \u0432 \u0431\u0430\u043D\u043A\u0435 \xB7 15 \u043F\u043E\u043B\u043D\u044B\u0445 \u043F\u0440\u043E\u0431\u043D\u044B\u0445 \u0432\u0430\u0440\u0438\u0430\u043D\u0442\u043E\u0432 (390 \u0437\u0430\u0434\u0430\u043D\u0438\u0439) \xB7 \u043D\u043E\u043C\u0435\u0440\u0430 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 1\u201326 \xB7 \u0440\u0435\u0436\u0438\u043C\u044B \xAB\u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430\xBB \u0438 \xAB\u042D\u043A\u0437\u0430\u043C\u0435\u043D\xBB", me?.is_premium ? ' · у вас Premium 👑' : ' · бесплатно 10 задач в день', " \xB7 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438", /*#__PURE__*/React.createElement("nav", {
+    className: "mt-3 flex flex-wrap justify-center gap-x-4 gap-y-1 font-bold"
+  }, /*#__PURE__*/React.createElement("a", {
+    href: "/about",
+    className: "hover:text-indigo-600 dark:hover:text-indigo-400"
+  }, "\u041E \u043F\u0440\u043E\u0435\u043A\u0442\u0435"), /*#__PURE__*/React.createElement("a", {
+    href: "/privacy",
+    className: "hover:text-indigo-600 dark:hover:text-indigo-400"
+  }, "\u041F\u043E\u043B\u0438\u0442\u0438\u043A\u0430 \u043A\u043E\u043D\u0444\u0438\u0434\u0435\u043D\u0446\u0438\u0430\u043B\u044C\u043D\u043E\u0441\u0442\u0438"), /*#__PURE__*/React.createElement("a", {
+    href: "/terms",
+    className: "hover:text-indigo-600 dark:hover:text-indigo-400"
+  }, "\u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C\u0441\u043A\u043E\u0435 \u0441\u043E\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435"), /*#__PURE__*/React.createElement("a", {
+    href: "/contacts",
+    className: "hover:text-indigo-600 dark:hover:text-indigo-400"
+  }, "\u041A\u043E\u043D\u0442\u0430\u043A\u0442\u044B"))), logoutOpen && /*#__PURE__*/React.createElement(LogoutConfirm, {
     name: me ? me.name : '',
     onClose: () => setLogoutOpen(false),
     onConfirm: confirmLogout
@@ -3078,7 +3219,9 @@ function Runner({
         className: "text-slate-400"
       }, "\u0417\u0430\u0434\u0430\u043D\u0438\u0435 \u2116", t.exam_number, " \xB7 ", t.topic)), /*#__PURE__*/React.createElement("p", {
         className: "font-bold mt-3 whitespace-pre-line"
-      }, t.question), /*#__PURE__*/React.createElement("p", {
+      }, /*#__PURE__*/React.createElement(RichText, {
+        text: t.question
+      })), /*#__PURE__*/React.createElement("p", {
         className: "text-sm font-semibold mt-3 text-slate-600 dark:text-slate-300"
       }, "\u0412\u0430\u0448 \u043E\u0442\u0432\u0435\u0442: ", /*#__PURE__*/React.createElement("b", null, String(getAnswer(t) || '—')), " \xB7 \u041F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u044B\u0439: ", /*#__PURE__*/React.createElement("b", {
         className: "text-indigo-600 dark:text-indigo-400"
@@ -3086,7 +3229,9 @@ function Runner({
         className: "mt-3 bg-slate-50 dark:bg-slate-800/70 rounded-2xl p-4 text-sm whitespace-pre-line font-medium text-slate-700 dark:text-slate-200"
       }, /*#__PURE__*/React.createElement("b", {
         className: "text-indigo-600 dark:text-indigo-400"
-      }, "\u0420\u0435\u0448\u0435\u043D\u0438\u0435:"), '\n', res.solution));
+      }, "\u0420\u0435\u0448\u0435\u043D\u0438\u0435:"), '\n', /*#__PURE__*/React.createElement(RichText, {
+        text: res.solution
+      })));
     }));
   }
   const result = task ? checked[task.id] : null;
@@ -3145,7 +3290,9 @@ function Runner({
     className: "text-slate-400"
   }, DIFF_LABEL[task.difficulty]))), /*#__PURE__*/React.createElement("p", {
     className: "text-[17px] sm:text-lg font-bold leading-relaxed mt-4 whitespace-pre-line"
-  }, task.question), /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement(RichText, {
+    text: task.question
+  })), /*#__PURE__*/React.createElement("div", {
     className: "mt-6"
   }, taskTypeOf(task) === 'single_choice' && task.options && /*#__PURE__*/React.createElement("div", {
     className: "space-y-2.5"
@@ -3256,7 +3403,9 @@ function Runner({
     className: "mt-3 bg-white/70 dark:bg-slate-900/70 rounded-2xl p-4 text-sm sm:text-[15px] font-medium whitespace-pre-line leading-relaxed"
   }, /*#__PURE__*/React.createElement("b", {
     className: "text-indigo-600 dark:text-indigo-400"
-  }, "\u0420\u0435\u0448\u0435\u043D\u0438\u0435:"), '\n', result.solution))), /*#__PURE__*/React.createElement("div", {
+  }, "\u0420\u0435\u0448\u0435\u043D\u0438\u0435:"), '\n', /*#__PURE__*/React.createElement(RichText, {
+    text: result.solution
+  })))), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap gap-3 mt-5"
   }, /*#__PURE__*/React.createElement("button", {
     onClick: () => setIdx(Math.max(0, idx - 1)),
@@ -3620,53 +3769,85 @@ function VariantRunner({
     finishingRef.current = true;
     setFinishing(true);
     try {
-      const results = useTasks.map(t => {
-        const ans = answerOf(t);
-        const correct = ptCheckAnswer(t, ans);
-        const score = ptVariantTaskScore(t, ans);
-        const max = ptVariantTaskMax(t);
-        return {
-          task_id: t.id,
-          exam_number: t.exam_number,
-          section_id: t.section_id,
-          section_name: t.section_name || '',
-          topic: t.topic || '',
-          answer: ans,
-          correct: !!correct,
-          score: score,
-          max: max,
-          correct_answer: String(t.correct_options !== undefined && t.correct_options !== '' ? t.correct_options : t.answer || ''),
-          solution: t.solution || '',
-          hint: t.hint || '',
-          criteria: t.criteria || ''
-        };
-      });
-      const primary = results.reduce((sum, r) => sum + r.score, 0);
-      const max = results.reduce((sum, r) => sum + r.max, 0);
-      const byId = {};
-      results.forEach(r => {
-        byId[r.task_id] = r;
-      });
-      let xpGain = 0;
-      const limInfo = ptLimitsInfo(user);
-      const doneTodayStr = new Set([...ptUsedTodaySet(user)].map(String));
-      const seenFresh = new Set();
-      let freshLeft = limInfo.unlimited ? Infinity : Math.max(0, (limInfo.limit || FREE_DAILY_LIMIT_STATIC) - doneTodayStr.size);
-      useTasks.forEach(t => {
-        try {
-          const key = String(t.id);
-          const isFresh = !doneTodayStr.has(key) && !seenFresh.has(key);
-          seenFresh.add(key);
-          let overLimit = false;
-          if (isFresh) {
-            if (freshLeft > 0) freshLeft--;else overLimit = true;
-          }
-          const rec = ptRecordAttempt(user, t, byId[t.id] ? byId[t.id].answer : '', 'exam', false, overLimit ? {
-            overLimit: true
-          } : null);
-          xpGain += Number(rec.xp_gain || 0);
-        } catch (e) {}
-      });
+      /* Серверная проверка варианта: сервер ставит частичные баллы, записывает
+         попытки и считает XP. Локальный путь — только для статической версии (Pages). */
+      let serverResp = null;
+      try {
+        const resp = await api('/api/variants/' + variantId + '/check', {
+          method: 'POST',
+          body: JSON.stringify({
+            user: user,
+            answers: useTasks.map(t => ({
+              task_id: t.id,
+              answer: answerOf(t)
+            }))
+          })
+        });
+        if (resp && Array.isArray(resp.results) && resp.results.length) serverResp = resp;
+      } catch (e) {
+        serverResp = null;
+      }
+      let results,
+        primary,
+        max,
+        xpGain = 0;
+      if (serverResp) {
+        results = serverResp.results;
+        primary = Number(serverResp.primary || 0);
+        max = Number(serverResp.max || 0);
+        xpGain = Number(serverResp.xpGain || 0);
+      } else {
+        if (!useTasks[0] || useTasks[0].correct_options === undefined && useTasks[0].answer === undefined) {
+          showToast('Сервер проверки недоступен — вариант не завершён');
+          return;
+        }
+        results = useTasks.map(t => {
+          const ans = answerOf(t);
+          const correct = ptCheckAnswer(t, ans);
+          const score = ptVariantTaskScore(t, ans);
+          const max = ptVariantTaskMax(t);
+          return {
+            task_id: t.id,
+            exam_number: t.exam_number,
+            section_id: t.section_id,
+            section_name: t.section_name || '',
+            topic: t.topic || '',
+            answer: ans,
+            correct: !!correct,
+            score: score,
+            max: max,
+            correct_answer: String(t.correct_options !== undefined && t.correct_options !== '' ? t.correct_options : t.answer || ''),
+            solution: t.solution || '',
+            hint: t.hint || '',
+            criteria: t.criteria || ''
+          };
+        });
+        primary = results.reduce((sum, r) => sum + r.score, 0);
+        max = results.reduce((sum, r) => sum + r.max, 0);
+        const byId = {};
+        results.forEach(r => {
+          byId[r.task_id] = r;
+        });
+        const limInfo = ptLimitsInfo(user);
+        const doneTodayStr = new Set([...ptUsedTodaySet(user)].map(String));
+        const seenFresh = new Set();
+        let freshLeft = limInfo.unlimited ? Infinity : Math.max(0, (limInfo.limit || FREE_DAILY_LIMIT_STATIC) - doneTodayStr.size);
+        useTasks.forEach(t => {
+          try {
+            const key = String(t.id);
+            const isFresh = !doneTodayStr.has(key) && !seenFresh.has(key);
+            seenFresh.add(key);
+            let overLimit = false;
+            if (isFresh) {
+              if (freshLeft > 0) freshLeft--;else overLimit = true;
+            }
+            const rec = ptRecordAttempt(user, t, byId[t.id] ? byId[t.id].answer : '', 'exam', false, overLimit ? {
+              overLimit: true
+            } : null);
+            xpGain += Number(rec.xp_gain || 0);
+          } catch (e) {}
+        });
+      }
       const result = {
         primary: primary,
         max: max,
@@ -3823,7 +4004,9 @@ function VariantRunner({
         className: "text-slate-400"
       }, r.topic || t.topic)), /*#__PURE__*/React.createElement("p", {
         className: "font-bold mt-3 whitespace-pre-line"
-      }, t.question), /*#__PURE__*/React.createElement("p", {
+      }, /*#__PURE__*/React.createElement(RichText, {
+        text: t.question
+      })), /*#__PURE__*/React.createElement("p", {
         className: "text-sm font-semibold mt-3 text-slate-600 dark:text-slate-300"
       }, "\u0412\u0430\u0448 \u043E\u0442\u0432\u0435\u0442: ", /*#__PURE__*/React.createElement("b", null, String(yourDisplay)), " \xB7 \u041F\u0440\u0430\u0432\u0438\u043B\u044C\u043D\u044B\u0439: ", /*#__PURE__*/React.createElement("b", {
         className: "text-indigo-600 dark:text-indigo-400"
@@ -3835,7 +4018,9 @@ function VariantRunner({
         className: "text-indigo-600 dark:text-indigo-400"
       }, "\u042D\u0442\u0430\u043B\u043E\u043D\u043D\u043E\u0435 \u0440\u0435\u0448\u0435\u043D\u0438\u0435:"), /*#__PURE__*/React.createElement("div", {
         className: "mt-1"
-      }, t.solution || r.solution)), Number(r.exam_number) >= 21 && (t.criteria || r.criteria) && /*#__PURE__*/React.createElement("div", {
+      }, /*#__PURE__*/React.createElement(RichText, {
+        text: t.solution || r.solution
+      }))), Number(r.exam_number) >= 21 && (t.criteria || r.criteria) && /*#__PURE__*/React.createElement("div", {
         className: "mt-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-2xl p-4 text-sm font-semibold whitespace-pre-line"
       }, /*#__PURE__*/React.createElement("b", null, "\u041A\u0440\u0438\u0442\u0435\u0440\u0438\u0438 \u043E\u0446\u0435\u043D\u0438\u0432\u0430\u043D\u0438\u044F:"), /*#__PURE__*/React.createElement("div", {
         className: "mt-1 font-medium"
@@ -3947,7 +4132,9 @@ function VariantRunner({
     className: "text-slate-400"
   }, DIFF_LABEL[task.difficulty]))), /*#__PURE__*/React.createElement("p", {
     className: "text-[17px] sm:text-lg font-bold leading-relaxed mt-4 whitespace-pre-line"
-  }, task.question), /*#__PURE__*/React.createElement("div", {
+  }, /*#__PURE__*/React.createElement(RichText, {
+    text: task.question
+  })), /*#__PURE__*/React.createElement("div", {
     className: "mt-6"
   }, taskTypeOf(task) === 'single_choice' && task.options && /*#__PURE__*/React.createElement("div", {
     className: "space-y-2.5"
@@ -4243,7 +4430,20 @@ function useLeaderboardData() {
   useEffect(() => {
     let alive = true;
     api('/api/leaderboard' + (tick ? '?force=1' : '')).then(d => {
-      if (alive) setData(d);
+      if (!alive || !d) return;
+      if (d.mode === 'server' && Array.isArray(d.entries)) {
+        /* сервер отдаёт только реальных пользователей; демо-строки добавляем на клиенте */
+        const demo = PT_DEMO_LEADERBOARD.map(e => ({
+          ...e,
+          accuracy: e.total ? Math.round(1000 * e.correct / e.total) / 10 : 0
+        }));
+        const merged = d.entries.concat(demo).sort((a, b) => (b.xp || 0) - (a.xp || 0));
+        setData({
+          ...d,
+          entries: merged,
+          status: 'online'
+        });
+      } else setData(d);
     }).catch(() => {
       if (alive) setData({
         entries: [],
@@ -4346,7 +4546,7 @@ function LeadersView({
   }, "\uD83D\uDD04 \u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C"), /*#__PURE__*/React.createElement("button", {
     onClick: push,
     disabled: !data || !data.can_push || busy,
-    title: data && data.can_push ? 'Отправить объединённый лидерборд в общее хранилище' : 'Нужен GitHub PAT администратора или настройка внешнего хранилища в docs/config.js',
+    title: data && data.can_push ? 'Отправить объединённый лидерборд в общее хранилище' : data && data.mode === 'server' ? 'На сервере лидерборд обновляется автоматически из попыток пользователей' : 'Нужен GitHub PAT администратора или настройка внешнего хранилища в docs/config.js',
     className: "bg-gradient-to-r from-amber-500 to-orange-500 text-white font-extrabold px-4 py-2.5 rounded-xl shadow-lg active:scale-95 transition disabled:opacity-40 disabled:shadow-none"
   }, busy ? 'Отправляем…' : '⬆ В общий лидерборд'))), data === null ? /*#__PURE__*/React.createElement("div", {
     className: "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 text-center font-display font-bold text-slate-400"

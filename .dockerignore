@@ -1,0 +1,7 @@
+.git
+.arena
+node_modules
+__pycache__
+*.pyc
+server/physics.db
+.env
