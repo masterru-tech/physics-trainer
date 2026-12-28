@@ -45,7 +45,6 @@ SECTIONS_META = [
     ("Электродинамика", "electro", "⚡", "Электростатика, постоянный ток, магнитное поле, индукция."),
     ("Оптика", "optics", "🔦", "Геометрическая и волновая оптика, линзы, интерференция и дифракция."),
     ("Квантовая физика", "quantum", "⚛️", "Фотоэффект, строение атома, ядерная физика."),
-    ("Астрофизика", "astro", "🪐", "Небесная механика, звёзды, Солнечная система, масштабы Вселенной."),
 ]
 
 # ---------------------------------------------------------------- DB
@@ -81,6 +80,7 @@ def init_db():
         solution TEXT DEFAULT '',
         hint TEXT DEFAULT '',
         difficulty INTEGER DEFAULT 1,
+        criteria TEXT DEFAULT '',
         source TEXT DEFAULT 'bank',
         created_at TEXT DEFAULT ''
     );
@@ -140,6 +140,11 @@ def migrate(conn):
                       ("free_day", "TEXT DEFAULT ''")]:
         if col not in ucols:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {decl}")
+    # миграция: критерии части 2 (ЕГЭ-26, задания 21–26)
+    _tcols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+    if "criteria" not in _tcols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN criteria TEXT DEFAULT ''")
+        conn.commit()
     # backfill канонических типов и правильных ответов из легаси-полей
     for legacy, canon in [("single", "single_choice"), ("multiple", "multi_choice")]:
         conn.execute("UPDATE tasks SET task_type=? WHERE type=? AND (task_type IS NULL OR task_type='' OR task_type='numeric')",
@@ -160,11 +165,11 @@ def seed_tasks(conn):
         if sid is None: continue
         opts = json.dumps(t.get("options"), ensure_ascii=False) if t.get("options") else None
         canon = canonical_type(t.get("task_type") or t.get("type", "single"))
-        conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,task_type,question,options,answer,correct_options,unit,tolerance,solution,hint,difficulty,source,created_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        conn.execute("""INSERT INTO tasks(section_id,exam_number,topic,type,task_type,question,options,answer,correct_options,unit,tolerance,solution,hint,difficulty,criteria,source,created_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                      (sid, t["exam_number"], t.get("topic",""), LEGACY_BY_CANONICAL.get(canon, "single"), canon, t["question"], opts,
                       str(t["answer"]), str(t.get("correct_options", t["answer"])), t.get("unit",""), float(t.get("tolerance",0.02)), t.get("solution",""),
-                      t.get("hint",""), int(t.get("difficulty",1)), "bank", now))
+                      t.get("hint",""), int(t.get("difficulty",1)), t.get("criteria",""), "bank", now))
     conn.commit()
 
 def row_to_task(r, include_answer=False):
@@ -717,9 +722,9 @@ def api_create_task():
     try:
         exam_number = int(data["exam_number"])
     except Exception:
-        conn.close(); return jsonify(error="exam_number должен быть числом от 1 до 30"), 400
-    if not (1 <= exam_number <= 30):
-        conn.close(); return jsonify(error="exam_number должен быть от 1 до 30"), 400
+        conn.close(); return jsonify(error="exam_number должен быть числом от 1 до 26"), 400
+    if not (1 <= exam_number <= 26):
+        conn.close(); return jsonify(error="exam_number должен быть от 1 до 26"), 400
     try:
         tolerance = float(data.get("tolerance", 0.02))
     except Exception:

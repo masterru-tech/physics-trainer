@@ -256,8 +256,8 @@ async function ptGhWriteWithRetry(path, build, message) {
   }
   throw lastErr || new Error('GitHub: не удалось записать файл ' + path);
 }
-/* ---- расширенный банк задач по разделам (docs/data/tasks_*.json, +300 задач) ---- */
-const PT_BANK_FILES = ['tasks_mechanics.json', 'tasks_thermo.json', 'tasks_electro.json', 'tasks_optics.json', 'tasks_quantum.json', 'tasks_astro.json', 'tasks_batch_01.json', 'tasks_batch_02.json', 'tasks_batch_03.json', 'tasks_batch_04.json'];
+/* ---- банк задач по разделам (docs/data/tasks_*.json; тот же банк встроен в data.js) ---- */
+const PT_BANK_FILES = ['tasks_mechanics.json', 'tasks_thermo.json', 'tasks_electro.json', 'tasks_optics.json', 'tasks_quantum.json'];
 let ptBankFiles = {
   tasks: [],
   loaded: false,
@@ -540,16 +540,26 @@ function fmtTrialTime(sec) {
   const pad = n => String(n).padStart(2, '0');
   return h > 0 ? h + ':' + pad(m) + ':' + pad(ss) : pad(m) + ':' + pad(ss);
 }
+const PT_PART2_MAX = {
+  21: 3,
+  22: 2,
+  23: 2,
+  24: 3,
+  25: 3,
+  26: 4
+}; /* максимумы части 2 по ФИПИ-2026 */
 function ptVariantTaskMax(t) {
   if (!t) return 0;
-  if (Number(t.exam_number) >= 25) return 2;
+  const en = Number(t.exam_number);
+  if (en >= 21) return PT_PART2_MAX[en] || 2;
+  if (en === 19 || en === 20) return 1; /* №19 и №20 части 1 оцениваются в 1 балл (ФИПИ-2026) */
   return taskTypeOf(t) === 'multi_choice' ? 2 : 1;
 }
 function ptVariantTaskScore(t, userAnswer) {
   if (!t) return 0;
   const max = ptVariantTaskMax(t);
   if (ptCheckAnswer(t, userAnswer)) return max;
-  if (Number(t.exam_number) < 25 && taskTypeOf(t) === 'multi_choice') {
+  if (Number(t.exam_number) < 21 && Number(t.exam_number) !== 20 && taskTypeOf(t) === 'multi_choice') {
     const correctRaw = String(t.correct_options !== undefined && t.correct_options !== '' ? t.correct_options : t.answer || '');
     const exp = ptParseIndexSet(correctRaw);
     const got = ptParseIndexSet(userAnswer);
@@ -771,7 +781,7 @@ function ptValidateTaskFields(raw) {
   const sectionId = +raw.section_id;
   if (!ptBaseSections().some(x => x.id === sectionId)) return bad('bad section_id');
   const examNumber = +raw.exam_number;
-  if (!Number.isInteger(examNumber) || examNumber < 1 || examNumber > 30) return bad('exam_number должен быть от 1 до 30');
+  if (!Number.isInteger(examNumber) || examNumber < 1 || examNumber > 26) return bad('exam_number должен быть от 1 до 26');
   const difficulty = Math.min(3, Math.max(1, Math.round(+raw.difficulty || 1)));
   let options = null;
   if (raw.options !== undefined && raw.options !== null) {
@@ -2363,7 +2373,7 @@ function App() {
     onOpenAuth: () => setAuthOpen(true)
   }))), /*#__PURE__*/React.createElement("footer", {
     className: "border-t border-slate-200 dark:border-slate-800 py-6 text-center text-xs text-slate-500 dark:text-slate-400 px-4"
-  }, "\u0422\u0440\u0435\u043D\u0430\u0436\u0451\u0440 \u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D \xB7 ", totalTasks || '180+', " \u0437\u0430\u0434\u0430\u0447 \u0432 \u0431\u0430\u043D\u043A\u0435 \xB7 15 \u043F\u043E\u043B\u043D\u044B\u0445 \u043F\u0440\u043E\u0431\u043D\u044B\u0445 \u0432\u0430\u0440\u0438\u0430\u043D\u0442\u043E\u0432 (450 \u0437\u0430\u0434\u0430\u043D\u0438\u0439) \xB7 \u043D\u043E\u043C\u0435\u0440\u0430 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 1\u201330 \xB7 \u0440\u0435\u0436\u0438\u043C\u044B \xAB\u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430\xBB \u0438 \xAB\u042D\u043A\u0437\u0430\u043C\u0435\u043D\xBB", me?.is_premium ? ' · у вас Premium 👑' : ' · бесплатно 10 задач в день', " \xB7 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438"), logoutOpen && /*#__PURE__*/React.createElement(LogoutConfirm, {
+  }, "\u0422\u0440\u0435\u043D\u0430\u0436\u0451\u0440 \u043F\u043E \u0444\u0438\u0437\u0438\u043A\u0435 \u0415\u0413\u042D \xB7 ", totalTasks || '180+', " \u0437\u0430\u0434\u0430\u0447 \u0432 \u0431\u0430\u043D\u043A\u0435 \xB7 15 \u043F\u043E\u043B\u043D\u044B\u0445 \u043F\u0440\u043E\u0431\u043D\u044B\u0445 \u0432\u0430\u0440\u0438\u0430\u043D\u0442\u043E\u0432 (390 \u0437\u0430\u0434\u0430\u043D\u0438\u0439) \xB7 \u043D\u043E\u043C\u0435\u0440\u0430 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 1\u201326 \xB7 \u0440\u0435\u0436\u0438\u043C\u044B \xAB\u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430\xBB \u0438 \xAB\u042D\u043A\u0437\u0430\u043C\u0435\u043D\xBB", me?.is_premium ? ' · у вас Premium 👑' : ' · бесплатно 10 задач в день', " \xB7 \u043F\u0440\u043E\u0433\u0440\u0435\u0441\u0441 \u0441\u043E\u0445\u0440\u0430\u043D\u044F\u0435\u0442\u0441\u044F \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438"), logoutOpen && /*#__PURE__*/React.createElement(LogoutConfirm, {
     name: me ? me.name : '',
     onClose: () => setLogoutOpen(false),
     onConfirm: confirmLogout
@@ -2516,7 +2526,7 @@ function Home({
     className: "relative max-w-2xl"
   }, /*#__PURE__*/React.createElement("p", {
     className: "font-display text-[11px] sm:text-xs tracking-[0.25em] uppercase opacity-80"
-  }, "\u0415\u0413\u042D \xB7 \u0424\u0438\u0437\u0438\u043A\u0430 \xB7 1\u201330 \u0437\u0430\u0434\u0430\u043D\u0438\u044F"), /*#__PURE__*/React.createElement("h1", {
+  }, "\u0415\u0413\u042D \xB7 \u0424\u0438\u0437\u0438\u043A\u0430 \xB7 \u0437\u0430\u0434\u0430\u043D\u0438\u044F 1\u201326"), /*#__PURE__*/React.createElement("h1", {
     className: "font-display font-black text-3xl sm:text-5xl leading-tight mt-3"
   }, "\u0420\u0435\u0448\u0430\u0439. \u041F\u0440\u043E\u0432\u0435\u0440\u044F\u0439.", /*#__PURE__*/React.createElement("br", null), "\u0421\u0434\u0430\u0432\u0430\u0439 \u043D\u0430 \u043C\u0430\u043A\u0441\u0438\u043C\u0443\u043C."), /*#__PURE__*/React.createElement("p", {
     className: "mt-4 text-white/85 font-medium sm:text-lg"
@@ -2537,7 +2547,7 @@ function Home({
     className: "bg-white/15 rounded-full px-3 py-1.5"
   }, "\uD83D\uDCDA ", sections.reduce((a, s) => a + (s.task_count || 0), 0) || 480, " \u0437\u0430\u0434\u0430\u0447"), /*#__PURE__*/React.createElement("span", {
     className: "bg-white/15 rounded-full px-3 py-1.5"
-  }, "\uD83E\uDDE9 6 \u0440\u0430\u0437\u0434\u0435\u043B\u043E\u0432 \xD7 30 \u043D\u043E\u043C\u0435\u0440\u043E\u0432"), /*#__PURE__*/React.createElement("span", {
+  }, "\uD83E\uDDE9 5 \u0440\u0430\u0437\u0434\u0435\u043B\u043E\u0432 \xD7 26 \u043D\u043E\u043C\u0435\u0440\u043E\u0432"), /*#__PURE__*/React.createElement("span", {
     className: "bg-white/15 rounded-full px-3 py-1.5"
   }, "\u2705 \u0420\u0435\u0448\u0435\u043D\u043E \u0432\u0435\u0440\u043D\u043E: ", stats?.mastered || 0), /*#__PURE__*/React.createElement("span", {
     className: "bg-white/15 rounded-full px-3 py-1.5"
@@ -2676,7 +2686,7 @@ function Home({
       className: "bg-slate-100 dark:bg-slate-800 rounded-full px-2.5 py-1"
     }, s.task_count, " \u0437\u0430\u0434\u0430\u0447"), /*#__PURE__*/React.createElement("span", {
       className: "bg-slate-100 dark:bg-slate-800 rounded-full px-2.5 py-1"
-    }, "\u043D\u043E\u043C\u0435\u0440\u0430 1\u201330"), st && st.attempts > 0 && /*#__PURE__*/React.createElement("span", {
+    }, "\u043D\u043E\u043C\u0435\u0440\u0430 1\u201326"), st && st.attempts > 0 && /*#__PURE__*/React.createElement("span", {
       className: "bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 rounded-full px-2.5 py-1"
     }, st.percent, "% \u0432\u0435\u0440\u043D\u043E")), st && st.attempts > 0 && /*#__PURE__*/React.createElement("div", {
       className: "h-2 bg-slate-100 dark:bg-slate-800 rounded-full mt-3 overflow-hidden"
@@ -2698,7 +2708,7 @@ function Home({
       gridTemplateColumns: 'repeat(auto-fill,minmax(52px,1fr))'
     }
   }, Array.from({
-    length: 30
+    length: 26
   }, (_, i) => i + 1).map(n => /*#__PURE__*/React.createElement("button", {
     key: n,
     onClick: () => setExamNumber(examNumber === n ? null : n),
@@ -3350,7 +3360,7 @@ function VariantsView({
     }, "\u2713 \u041F\u0440\u043E\u0439\u0434\u0435\u043D \xB7 \u043F\u0435\u0440\u0432\u0438\u0447\u043D\u044B\u0439 ", p.result.primary, " \u0438\u0437 ", p.result.max, " \xB7 \u2248", p.result.score100, " \u0438\u0437 100");
     return /*#__PURE__*/React.createElement("p", {
       className: "text-sm font-extrabold text-indigo-600 dark:text-indigo-400"
-    }, "\u25CF \u0412 \u043F\u0440\u043E\u0446\u0435\u0441\u0441\u0435 \xB7 \u043E\u0442\u0432\u0435\u0447\u0435\u043D\u043E ", answeredIn(p), " \u0438\u0437 30 \xB7 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ", fmtTrialTime(p.timeLeft));
+    }, "\u25CF \u0412 \u043F\u0440\u043E\u0446\u0435\u0441\u0441\u0435 \xB7 \u043E\u0442\u0432\u0435\u0447\u0435\u043D\u043E ", answeredIn(p), " \u0438\u0437 26 \xB7 \u043E\u0441\u0442\u0430\u043B\u043E\u0441\u044C ", fmtTrialTime(p.timeLeft));
   };
   const actions = entry => {
     const p = progressOf(entry);
@@ -3389,9 +3399,9 @@ function VariantsView({
     className: "font-display font-black text-2xl sm:text-3xl"
   }, "\uD83E\uDDEA \u041F\u0440\u043E\u0431\u043D\u044B\u0435 \u0415\u0413\u042D"), /*#__PURE__*/React.createElement("p", {
     className: "text-slate-500 dark:text-slate-400 font-semibold mt-1"
-  }, "15 \u043F\u043E\u043B\u043D\u044B\u0445 \u0432\u0430\u0440\u0438\u0430\u043D\u0442\u043E\u0432 \xB7 30 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 \xB7 235 \u043C\u0438\u043D\u0443\u0442 \xB7 \u0430\u0432\u0442\u043E\u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u0435 \u043E\u0442\u0432\u0435\u0442\u043E\u0432 \u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0442 \u043F\u043E\u0441\u043B\u0435 \u043F\u0435\u0440\u0435\u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0438 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u044B")), /*#__PURE__*/React.createElement("span", {
+  }, "15 \u043F\u043E\u043B\u043D\u044B\u0445 \u0432\u0430\u0440\u0438\u0430\u043D\u0442\u043E\u0432 \xB7 26 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 \xB7 235 \u043C\u0438\u043D\u0443\u0442 \xB7 \u0430\u0432\u0442\u043E\u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u0435 \u043E\u0442\u0432\u0435\u0442\u043E\u0432 \u0438 \u0432\u043E\u0437\u0432\u0440\u0430\u0442 \u043F\u043E\u0441\u043B\u0435 \u043F\u0435\u0440\u0435\u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0438 \u0441\u0442\u0440\u0430\u043D\u0438\u0446\u044B")), /*#__PURE__*/React.createElement("span", {
     className: "text-xs font-extrabold bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 rounded-full px-3 py-2"
-  }, "15 \xD7 30 = 450 \u0437\u0430\u0434\u0430\u043D\u0438\u0439")), error && !entries.length && /*#__PURE__*/React.createElement("div", {
+  }, "15 \xD7 26 = 390 \u0437\u0430\u0434\u0430\u043D\u0438\u0439")), error && !entries.length && /*#__PURE__*/React.createElement("div", {
     className: "bg-rose-50 dark:bg-rose-950/40 border-2 border-rose-200 dark:border-rose-900 rounded-3xl p-6 text-center"
   }, /*#__PURE__*/React.createElement("div", {
     className: "text-4xl"
@@ -3420,7 +3430,7 @@ function VariantsView({
     className: "font-display font-black text-3xl sm:text-4xl mt-4"
   }, weekEntry.title || 'Вариант ' + weekEntry.id), /*#__PURE__*/React.createElement("p", {
     className: "font-semibold text-white/85 mt-2"
-  }, "\u0421\u043B\u043E\u0436\u043D\u043E\u0441\u0442\u044C: ", weekEntry.difficulty || 'Повышенный', " \xB7 30 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 \xB7 235 \u043C\u0438\u043D\u0443\u0442 \xB7 \u0437\u0430\u0434\u0430\u043D\u0438\u044F 25\u201330 \u0441 \u044D\u0442\u0430\u043B\u043E\u043D\u043E\u043C \u0438 \u043A\u0440\u0438\u0442\u0435\u0440\u0438\u044F\u043C\u0438 \u043F\u043E\u0441\u043B\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u0438\u044F"), /*#__PURE__*/React.createElement("div", {
+  }, "\u0421\u043B\u043E\u0436\u043D\u043E\u0441\u0442\u044C: ", weekEntry.difficulty || 'Повышенный', " \xB7 26 \u0437\u0430\u0434\u0430\u043D\u0438\u0439 \xB7 235 \u043C\u0438\u043D\u0443\u0442 \xB7 \u0437\u0430\u0434\u0430\u043D\u0438\u044F 21\u201326 \u0441 \u044D\u0442\u0430\u043B\u043E\u043D\u043E\u043C \u0438 \u043A\u0440\u0438\u0442\u0435\u0440\u0438\u044F\u043C\u0438 \u043F\u043E\u0441\u043B\u0435 \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043D\u0438\u044F"), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap gap-1.5 mt-4"
   }, (weekEntry.topics || []).map((topic, i) => /*#__PURE__*/React.createElement("span", {
     key: i,
@@ -3463,7 +3473,7 @@ function VariantsView({
       className: "shrink-0 bg-orange-100 dark:bg-orange-950 text-orange-700 dark:text-orange-300 text-[11px] font-black px-2.5 py-1 rounded-full"
     }, "\uD83D\uDD25 \u0412\u0430\u0440\u0438\u0430\u043D\u0442 \u043D\u0435\u0434\u0435\u043B\u0438")), /*#__PURE__*/React.createElement("p", {
       className: "text-sm font-semibold text-slate-500 dark:text-slate-400 mt-1"
-    }, "\u0421\u043B\u043E\u0436\u043D\u043E\u0441\u0442\u044C: ", entry.difficulty || 'Повышенный', " \xB7 30 \u0437\u0430\u0434\u0430\u043D\u0438\u0439"), topicChips(entry), Array.isArray(entry.sections) && entry.sections.length > 0 && /*#__PURE__*/React.createElement("p", {
+    }, "\u0421\u043B\u043E\u0436\u043D\u043E\u0441\u0442\u044C: ", entry.difficulty || 'Повышенный', " \xB7 26 \u0437\u0430\u0434\u0430\u043D\u0438\u0439"), topicChips(entry), Array.isArray(entry.sections) && entry.sections.length > 0 && /*#__PURE__*/React.createElement("p", {
       className: "text-xs font-medium text-slate-400 mt-3 leading-relaxed"
     }, entry.sections.join(' · ')), /*#__PURE__*/React.createElement("div", {
       className: "mt-3"
@@ -3739,7 +3749,7 @@ function VariantRunner({
       g.max += Number(r.max || 0);
     });
     const groupRows = Object.values(groups).sort((a, b) => b.errors - a.errors || a.key.localeCompare(b.key, 'ru'));
-    const visibleResults = (fr.results || []).filter(r => resultFilter === 'all' ? true : resultFilter === 'errors' ? !r.correct : Number(r.exam_number) >= 25);
+    const visibleResults = (fr.results || []).filter(r => resultFilter === 'all' ? true : resultFilter === 'errors' ? !r.correct : Number(r.exam_number) >= 21);
     return /*#__PURE__*/React.createElement("div", {
       className: "max-w-4xl mx-auto space-y-5 fade-up"
     }, /*#__PURE__*/React.createElement("div", {
@@ -3784,7 +3794,7 @@ function VariantRunner({
       className: `text-xs font-black px-2.5 py-1 rounded-full ${g.errors ? 'bg-rose-600 text-white' : 'bg-emerald-600 text-white'}`
     }, g.errors ? 'ошибок: ' + g.errors : 'без ошибок')))), /*#__PURE__*/React.createElement("div", {
       className: "flex flex-wrap gap-2 mt-5"
-    }, [['all', 'Все задания'], ['errors', 'Только ошибки'], ['part2', 'Часть 2 · №25–30']].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
+    }, [['all', 'Все задания'], ['errors', 'Только ошибки'], ['part2', 'Часть 2 · №21–26']].map(([v, l]) => /*#__PURE__*/React.createElement("button", {
       key: v,
       onClick: () => setResultFilter(v),
       className: `text-sm font-extrabold px-4 py-2.5 rounded-2xl transition active:scale-95 ${resultFilter === v ? 'bg-indigo-600 text-white shadow-soft' : 'bg-slate-100 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950'}`
@@ -3825,7 +3835,7 @@ function VariantRunner({
         className: "text-indigo-600 dark:text-indigo-400"
       }, "\u042D\u0442\u0430\u043B\u043E\u043D\u043D\u043E\u0435 \u0440\u0435\u0448\u0435\u043D\u0438\u0435:"), /*#__PURE__*/React.createElement("div", {
         className: "mt-1"
-      }, t.solution || r.solution)), Number(r.exam_number) >= 25 && (t.criteria || r.criteria) && /*#__PURE__*/React.createElement("div", {
+      }, t.solution || r.solution)), Number(r.exam_number) >= 21 && (t.criteria || r.criteria) && /*#__PURE__*/React.createElement("div", {
         className: "mt-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-2xl p-4 text-sm font-semibold whitespace-pre-line"
       }, /*#__PURE__*/React.createElement("b", null, "\u041A\u0440\u0438\u0442\u0435\u0440\u0438\u0438 \u043E\u0446\u0435\u043D\u0438\u0432\u0430\u043D\u0438\u044F:"), /*#__PURE__*/React.createElement("div", {
         className: "mt-1 font-medium"
@@ -3922,7 +3932,7 @@ function VariantRunner({
     className: "flex flex-wrap items-center gap-2 text-xs font-bold"
   }, /*#__PURE__*/React.createElement("span", {
     className: "bg-violet-100 dark:bg-violet-950 text-violet-700 dark:text-violet-300 px-2.5 py-1 rounded-full font-extrabold"
-  }, "\u0427\u0430\u0441\u0442\u044C ", Number(task.exam_number) <= 24 ? 1 : 2), /*#__PURE__*/React.createElement(SectionBadge, {
+  }, "\u0427\u0430\u0441\u0442\u044C ", Number(task.exam_number) <= 20 ? 1 : 2), /*#__PURE__*/React.createElement(SectionBadge, {
     task: task,
     sections: sections
   }), /*#__PURE__*/React.createElement("span", {
@@ -4015,7 +4025,7 @@ function VariantRunner({
     className: "self-center font-extrabold text-slate-400 bg-slate-100 dark:bg-slate-800 px-3 py-2.5 rounded-xl text-sm"
   }, task.unit)), taskTypeOf(task) === 'numeric' && /*#__PURE__*/React.createElement("p", {
     className: "text-xs text-slate-400 font-semibold mt-2"
-  }, "\u041C\u043E\u0436\u043D\u043E \u043F\u0438\u0441\u0430\u0442\u044C \xAB5 \u043C/\u0441\xBB, \xAB2,5\xBB \u0438\u043B\u0438 \xAB2.5\xBB \u2014 \u0435\u0434\u0438\u043D\u0438\u0446\u044B \u0438 \u0437\u0430\u043F\u044F\u0442\u0430\u044F \u0443\u0447\u0438\u0442\u044B\u0432\u0430\u044E\u0442\u0441\u044F, \u043F\u043E\u0433\u0440\u0435\u0448\u043D\u043E\u0441\u0442\u044C \u0434\u043E ", ((Number(task.tolerance) || 0.02) * 100).toFixed(0), "%.")), Number(task.exam_number) >= 25 && /*#__PURE__*/React.createElement("div", {
+  }, "\u041C\u043E\u0436\u043D\u043E \u043F\u0438\u0441\u0430\u0442\u044C \xAB5 \u043C/\u0441\xBB, \xAB2,5\xBB \u0438\u043B\u0438 \xAB2.5\xBB \u2014 \u0435\u0434\u0438\u043D\u0438\u0446\u044B \u0438 \u0437\u0430\u043F\u044F\u0442\u0430\u044F \u0443\u0447\u0438\u0442\u044B\u0432\u0430\u044E\u0442\u0441\u044F, \u043F\u043E\u0433\u0440\u0435\u0448\u043D\u043E\u0441\u0442\u044C \u0434\u043E ", ((Number(task.tolerance) || 0.02) * 100).toFixed(0), "%.")), Number(task.exam_number) >= 21 && /*#__PURE__*/React.createElement("div", {
     className: "mt-5"
   }, /*#__PURE__*/React.createElement("label", {
     className: "text-xs font-extrabold uppercase tracking-wide text-slate-400"
@@ -4627,7 +4637,7 @@ function PricingView({
     className: "font-display font-black text-4xl mt-3"
   }, "0 \u20BD"), /*#__PURE__*/React.createElement("ul", {
     className: "text-sm font-semibold text-slate-500 dark:text-slate-400 space-y-2.5 mt-5 flex-1"
-  }, /*#__PURE__*/React.createElement("li", null, "\u2713 10 \u0437\u0430\u0434\u0430\u0447 \u0432 \u0434\u0435\u043D\u044C"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u0412\u0441\u0435 6 \u0440\u0430\u0437\u0434\u0435\u043B\u043E\u0432 \u0438 \u043D\u043E\u043C\u0435\u0440\u0430 1\u201330"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430 \u0441 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430\u043C\u0438"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u042D\u043A\u0437\u0430\u043C\u0435\u043D \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430 \u0438 \u0438\u0441\u0442\u043E\u0440\u0438\u044F")), /*#__PURE__*/React.createElement("button", {
+  }, /*#__PURE__*/React.createElement("li", null, "\u2713 10 \u0437\u0430\u0434\u0430\u0447 \u0432 \u0434\u0435\u043D\u044C"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u0412\u0441\u0435 5 \u0440\u0430\u0437\u0434\u0435\u043B\u043E\u0432 \u0438 \u043D\u043E\u043C\u0435\u0440\u0430 1\u201326"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u0422\u0440\u0435\u043D\u0438\u0440\u043E\u0432\u043A\u0430 \u0441 \u043F\u043E\u0434\u0441\u043A\u0430\u0437\u043A\u0430\u043C\u0438"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u042D\u043A\u0437\u0430\u043C\u0435\u043D \u0441 \u0442\u0430\u0439\u043C\u0435\u0440\u043E\u043C"), /*#__PURE__*/React.createElement("li", null, "\u2713 \u0421\u0442\u0430\u0442\u0438\u0441\u0442\u0438\u043A\u0430 \u0438 \u0438\u0441\u0442\u043E\u0440\u0438\u044F")), /*#__PURE__*/React.createElement("button", {
     onClick: goHome,
     className: "mt-6 w-full bg-slate-100 dark:bg-slate-800 font-extrabold py-3.5 rounded-2xl active:scale-95 transition"
   }, me && !me.is_premium ? 'Ваш текущий план' : 'Начать бесплатно')), plans.map(p => /*#__PURE__*/React.createElement("div", {
@@ -5108,7 +5118,7 @@ function AdminView({
     onChange: e => set('exam_number', e.target.value),
     className: inp + " mt-1.5"
   }, Array.from({
-    length: 30
+    length: 26
   }, (_, i) => i + 1).map(n => /*#__PURE__*/React.createElement("option", {
     key: n
   }, n)))), /*#__PURE__*/React.createElement("label", {
